@@ -1,19 +1,4 @@
-"""长期记忆：跨会话保存模型认为值得记住的事实。
-
-参考 s09 教程重构：
-
-  - 存储：`.memory/` 目录，每条记忆一个 `.md` 文件 + `MEMORY.md` 索引
-  - 召回：关键词匹配检索 top-k 条，注入用户消息（Phase 2 可改为模型选择）
-  - 提取：Stop hook 自动触发，模型返回候选，Harness 校验后写入（Phase 3）
-  - 整理：达到 20 条后自动合并（Phase 4 实现）
-
-记忆类型（s09）：
-
-  - user: 用户的长期偏好
-  - feedback: 以后仍适用的工作反馈
-  - project: 稳定的项目事实
-  - reference: 外部资料或查找线索
-"""
+"""长期记忆：跨会话保存模型认为值得记住的事实。"""
 
 import json
 import re
@@ -217,10 +202,7 @@ class MemoryStore:
         return True, ""
 
     def extract_memories_hook(self, messages: list, provider: Any = None) -> None:
-        """Stop hook：提取本轮对话中值得保存的记忆。
-
-        provider 由 bootstrap 传入，避免循环导入 config.provider。
-        """
+        """Stop hook：提取本轮对话中值得保存的记忆。"""
         if provider is None:
             return  # 测试时可能没有传 provider
 
@@ -462,11 +444,7 @@ Keep memories independent and self-contained. Return ONLY valid JSON, no other t
 
 @dataclass(frozen=True, eq=False)
 class MemoryExtractionHook:
-    """Stop hook：把 provider 绑定到 store 上。
-
-    用具名对象而不是 lambda：同一 (store, provider) 比较相等，
-    install_default_hooks 的幂等检查才有效。
-    """
+    """Stop hook：把 provider 绑定到 store 上。"""
 
     store: MemoryStore
     provider: Any

@@ -1,15 +1,4 @@
-"""Agent 工作循环。
-
-Agent 进程的核心逻辑：
-1. 循环认领任务并执行
-2. 检查并处理消息
-3. 支持优雅退出
-
-设计：
-- 运行在独立进程中（由 AgentManager 启动）
-- 通过共享文件系统通信（TaskBoard / MessageQueue）
-- 支持信号退出（SIGTERM / SIGINT）
-"""
+"""Agent 工作循环。"""
 
 import signal
 import sys
@@ -28,15 +17,7 @@ from myharness.teams.taskboard import TaskBoard
 
 
 class AgentWorker:
-    """
-    Agent 工作进程封装。
-
-    在独立进程中运行，循环执行以下流程：
-    1. 尝试认领任务
-    2. 执行任务（agent_loop）
-    3. 检查消息
-    4. 检查退出信号
-    """
+    """Agent 工作进程封装。"""
 
     def __init__(
         self,
@@ -45,17 +26,7 @@ class AgentWorker:
         poll_interval: float = 1.0,
         timeout_seconds: int = 300,
     ):
-        """
-        初始化 Agent 工作进程。
-
-        Args:
-            agent_id: Agent ID
-            team_dir: 团队目录
-            poll_interval: 轮询间隔（秒）
-            timeout_seconds: 任务超时时间（秒）。必须由 AgentManager 传进来 ——
-                子进程会重新构造 TaskBoard，用默认值会让「崩溃恢复」退化成
-                「等 300 秒」，配置在 manager 上改了也不生效。
-        """
+        """初始化 Agent 工作进程。"""
         self.agent_id = agent_id
         self.team_dir = team_dir
         self.poll_interval = poll_interval
@@ -86,14 +57,7 @@ class AgentWorker:
         self._should_stop = True
 
     def run(self) -> None:
-        """
-        主工作循环。
-
-        循环执行：
-        1. 认领并执行任务
-        2. 检查消息
-        3. 休眠（避免 CPU 空转）
-        """
+        """主工作循环。"""
         print(f"[{self.agent_id}] 启动，workspace={self.agent.workspace}")
 
         while not self._should_stop:
@@ -140,15 +104,7 @@ def run_worker(
     poll_interval: float = 1.0,
     timeout_seconds: int = 300,
 ) -> None:
-    """
-    启动 Agent 工作进程（进程入口函数）。
-
-    Args:
-        agent_id: Agent ID
-        team_dir: 团队目录
-        poll_interval: 轮询间隔（秒）
-        timeout_seconds: 任务超时时间（秒），与 AgentManager 保持一致
-    """
+    """启动 Agent 工作进程（进程入口函数）。"""
     worker = AgentWorker(agent_id, team_dir, poll_interval, timeout_seconds)
     worker.run()
 

@@ -1,18 +1,4 @@
-"""安全策略：工作区边界检查与危险操作拦截。
-
-本模块负责：
-1. 路径校验：所有文件操作必须在 workspace 内
-2. 命令检查：危险的 bash 命令被拒绝
-3. 审计日志：记录所有策略决策（允许/拒绝）
-
-命令检查按 **token** 判定，不做子串匹配。原因见下方 `_DANGEROUS_COMMANDS`
-上方的注释 —— 子串匹配的误拒率太高，而误拒会让模型反复试同一条命令。
-
-已知边界：只做**启发式**判定，不是能对抗刻意绕过的沙箱。`sh -c` / `eval`
-里的命令会被递归剥开重查，但 `python -c "..."`、base64 解码后再执行这类
-「换一个解释器」的写法挡不住 —— 要挡它们得做真正的语法分析。真正的边界
-是 workspace 路径检查 + 审计，命令检查只是拦住手滑。
-"""
+"""安全策略：工作区边界检查 + 危险命令拦截。"""
 
 import re
 import shlex
@@ -22,21 +8,9 @@ from typing import Any
 from myharness.audit import get_audit_logger
 
 
-# ============================================================
-# 命令检查规则
-# ============================================================
-#
-# 为什么不用子串匹配：`format`、`chmod 777`、`> /dev/` 这类模式会命中
-#    printf "format"、black --format、echo hi > /dev/null
-# 这些完全无害的命令。误拒的代价不只是这一次失败 —— 模型会以为是自己
-# 写错，换个写法再试，而用户看到的是「一条正常命令被拒绝」却查不出原因。
-#
-# 所以这里先按 shell 的复合命令分隔符切段，再对每一段分词，只在
-# 「命令名位置」和「参数形态」上匹配。子串匹配只保留给 fork bomb
-# 这种不存在正当用法的字面形态。
-#
-# 覆盖面是**启发式**的：它挡的是「模型手滑造成的灾难性操作」，
-# 不是一个能对抗刻意绕过的沙箱。真正的边界是 workspace 路径检查。
+# 命令检查按「切段 → 分词 → 看命令名与参数形态」做，不做子串匹配：
+# 子串会误伤 printf "format"、black --format、echo hi > /dev/null。
+# 覆盖面是启发式的，真正的边界是 workspace 路径检查。
 
 # 复合命令分隔符：一段命令的起点在这些符号之后
 _SEGMENT_SPLITTERS = ("&&", "||", "$(", ";", "|", "&", "`", "\n")
@@ -106,14 +80,7 @@ _SYMBOLIC_ALL_WRITE = re.compile(r"(?:[ugoa]*\+rwx|a=rwx)\Z")
 
 
 def _strip_wrapping(token: str) -> str:
-    """剥掉命令替换、引号、包裹括号留下的外壳。
-
-    `$(rm -rf /)` 被分隔符切开后，目标会带着尾巴 `)`；不剥掉就认不出
-    它是根目录，而 `printf "format"` 这类判定的前提也是先去掉引号。
-
-    注意只剥 `$(` 这个**整体前缀**，不能写成 `lstrip("$(")` ——
-    那会把 `$HOME` 里的 `$` 也吃掉，变出一个谁也认不出的 `HOME`。
-    """
+    """剥掉命令外层的引号、括号与命令替换包装。"""
     value = token.strip().strip("'\"")
     if value.startswith("$("):
         value = value[2:]
@@ -121,15 +88,7 @@ def _strip_wrapping(token: str) -> str:
 
 
 def _command_name(token: str) -> str:
-    """从一个 token 提取「命令名」：去外壳、取 basename、去可执行后缀、转小写。
-
-    `C:\\Windows\\System32\\format.com` -> `format`
-    `/usr/bin/mkfs.ext4`                -> `mkfs.ext4`
-
-    整段被引号包住的命令串（`sh -c "rm -rf /"` 的载荷）在这里只剩一个 token，
-    取它的第一个词 —— 否则 basename 会被末尾的 `/` 抹成空串，整段被当成
-    「没有命令名」跳过。
-    """
+    """提取命令名：去外壳、取 basename、去扩展名、转小写。"""
     name = _strip_wrapping(token).replace("\\", "/")
     if " " in name:
         name = name.split()[0]
@@ -141,16 +100,7 @@ def _command_name(token: str) -> str:
 
 
 def _tokenize(segment: str) -> list[str]:
-    """把一段命令切成 token。
-
-    用 `posix=False`：posix 模式会把反斜杠当转义符，于是
-    `C:\\Windows\\System32\\format.com` 被啃成 `C:WindowsSystem32format.com`，
-    Windows 路径形态的危险命令直接漏检。非 posix 模式保留引号，由
-    `_strip_wrapping` 统一剥掉 —— 一处处理比两处约定可靠。
-
-    引号不闭合等情况会让 shlex 抛错 —— 此时退化为按空白切分。
-    宁可切得粗一些（可能误拒），也不能因为解析失败就整段放行。
-    """
+    """把命令切成 token（引号内的空格不切）。"""
     try:
         return shlex.split(segment, posix=False)
     except ValueError:
@@ -174,11 +124,7 @@ def _is_assignment(token: str) -> bool:
 
 
 def _strip_wrappers(argv: list[str]) -> list[str]:
-    """跳过 sudo/nohup/env 这类包装命令，露出真正的指令。
-
-    包装命令自己还会带参数，其中「带值的选项」（`sudo -u root <cmd>` 的
-    root）最容易把参数误当成命令名 —— 只跳过以 `-` 开头的 token 是不够的。
-    """
+    """跳过 sudo/nohup/env 等包装命令，露出真正的指令。"""
     index = 0
     while index < len(argv):
         if _command_name(argv[index]) not in _WRAPPERS:
@@ -198,14 +144,7 @@ def _strip_wrappers(argv: list[str]) -> list[str]:
 
 
 def _nested_payload(argv: list[str]) -> str | None:
-    """取出嵌套 shell 里的那条命令：`sh -c "<cmd>"` / `eval "<cmd>"`。
-
-    这是旧实现唯一比 token 判定强的地方 —— 子串匹配顺带命中了嵌在字符串
-    里的 `rm -rf /`。既然改成 token 判定会丢掉这部分覆盖，就显式补回来，
-    而不是靠「顺带误伤」去覆盖。
-
-    返回前要剥掉载荷外面的引号：分词保留引号，不剥的话递归进来又是一整块。
-    """
+    """取出 sh -c / eval 里的那条命令。"""
     name = _command_name(argv[0])
     if name in _SHELL_COMMANDS:
         for index, token in enumerate(argv[1:], start=1):
@@ -261,11 +200,7 @@ def _check_dd(argv: list[str]) -> str | None:
 
 
 def _check_chmod(argv: list[str]) -> str | None:
-    """chmod：授予「所有人可写可执行」时拦截。
-
-    判的是权限位本身，不是字面子串 —— 于是 `chmod -R 777 x` 与
-    `chmod 0777 x` 都拦得住，而 `chmod +x script.sh` 正常放行。
-    """
+    """chmod：授予所有人可写可执行时拦截。"""
     for argument in argv[1:]:
         if argument.startswith("-"):
             continue
@@ -287,24 +222,11 @@ class SecurityPolicy:
     """安全策略：工作区边界 + 命令检查。"""
 
     def __init__(self, workspace: Path):
-        """
-        初始化安全策略。
-
-        Args:
-            workspace: 允许访问的工作区根目录（绝对路径）
-        """
+        """workspace: 允许访问的根目录。"""
         self.workspace = workspace.resolve()
 
     def check_path(self, path: str | Path) -> tuple[bool, str]:
-        """
-        检查路径是否在工作区内。
-
-        Args:
-            path: 要检查的路径（可以是相对或绝对路径）
-
-        Returns:
-            (是否允许, 原因说明)
-        """
+        """路径是否在工作区内，返回 (是否允许, 原因)。"""
         try:
             target = Path(path).resolve()
 
@@ -318,23 +240,11 @@ class SecurityPolicy:
             return False, f"路径解析失败: {e}"
 
     def check_command(self, command: str) -> tuple[bool, str]:
-        """
-        检查 bash 命令是否安全。
-
-        判定顺序：字面形态（fork bomb）→ 全串特征（重定向）→ 逐段命令名与参数。
-        先全串再看单段，是因为重定向的目标可能落在命令名的段之外
-        （例如 `cat x | tee y > /dev/sda`）。
-
-        Args:
-            command: 要执行的命令字符串
-
-        Returns:
-            (是否允许, 原因说明)
-        """
+        """命令是否危险，返回 (是否允许, 原因)。"""
         return self._check_command(command, depth=0)
 
     def _check_command(self, command: str, depth: int) -> tuple[bool, str]:
-        """check_command 的递归主体：depth 是已剥开的子 shell 层数。"""
+        """check_command 的递归主体；depth 是已剥开的子 shell 层数。"""
         text = command.strip()
         if not text:
             return True, "命令通过安全检查"
@@ -399,9 +309,7 @@ def get_policy() -> SecurityPolicy:
     return _policy
 
 
-# ============================================================
-# Hook：权限判定与审计
-# ============================================================
+# ---- Hook：权限判定与审计 ----
 
 # 需要路径边界检查的工具
 _PATH_TOOLS = {"read_file", "write_file", "edit_file"}
@@ -411,19 +319,7 @@ _COMMAND_TOOLS = {"bash"}
 
 
 def permission_hook(block: Any, workspace: Path | None = None) -> str | None:
-    """PreToolUse：所有工具的权限判定，并记录审计日志。
-
-    返回 None 表示放行；返回字符串表示拒绝，该字符串会成为 tool_result。
-
-    这个 hook 位于 dispatch 路径上，所以**新增工具无法绕过它** ——
-    只要工具走 execute_tool()，权限就一定被检查。
-
-    注意：路径检查是相对 policy.workspace 解析的，不依赖进程当前目录。
-
-    Args:
-        block: tool_use block
-        workspace: 工作目录；None 时使用全局 policy
-    """
+    """PreToolUse：权限判定的唯一入口，并写审计日志。"""
     # 使用显式传入的 workspace，否则回退到全局 policy
     if workspace is not None:
         policy = SecurityPolicy(workspace)

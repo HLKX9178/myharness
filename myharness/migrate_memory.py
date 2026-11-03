@@ -1,7 +1,4 @@
-"""迁移脚本：将旧的 memories.json 转为 .md 文件格式。
-
-用法：python -m myharness.migrate_memory
-"""
+"""迁移脚本：将旧的 memories.json 转为 .md 文件格式。"""
 
 import json
 import sys

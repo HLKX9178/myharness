@@ -1,11 +1,4 @@
-"""后台任务管理器。
-
-职责：
-1. 启动后台任务（线程池）
-2. 跟踪任务状态（运行中、完成、失败）
-3. 取消正在运行的任务
-4. 优雅关闭（等待任务完成）
-"""
+"""后台任务管理器。"""
 
 import threading
 import uuid
@@ -39,19 +32,10 @@ class TaskInfo:
 
 
 class BackgroundTaskManager:
-    """
-    后台任务管理器（单例）。
-
-    使用线程池执行任务，避免阻塞主循环。
-    """
+    """后台任务管理器（单例）。"""
 
     def __init__(self, max_workers: int = 4):
-        """
-        初始化管理器。
-
-        Args:
-            max_workers: 线程池最大工作线程数
-        """
+        """初始化管理器。"""
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self.tasks: dict[str, TaskInfo] = {}
         self.futures: dict[str, Future] = {}
@@ -65,21 +49,7 @@ class BackgroundTaskManager:
         name: str | None = None,
         **kwargs,
     ) -> str:
-        """
-        提交后台任务。
-
-        Args:
-            func: 要执行的函数
-            *args: 位置参数
-            name: 任务名称（可选）
-            **kwargs: 关键字参数
-
-        Returns:
-            task_id: 任务 ID
-
-        Raises:
-            RuntimeError: 管理器已关闭
-        """
+        """提交后台任务。"""
         if self._shutdown:
             raise RuntimeError("TaskManager is shut down")
 
@@ -107,15 +77,7 @@ class BackgroundTaskManager:
         args: tuple,
         kwargs: dict,
     ) -> None:
-        """
-        执行任务（在工作线程中）。
-
-        Args:
-            task_id: 任务 ID
-            func: 要执行的函数
-            args: 位置参数
-            kwargs: 关键字参数
-        """
+        """执行任务（在工作线程中）。"""
         with self._lock:
             if task_id in self.tasks:
                 self.tasks[task_id].status = TaskStatus.RUNNING
@@ -136,28 +98,12 @@ class BackgroundTaskManager:
                     self.tasks[task_id].finished_at = datetime.now().isoformat()
 
     def get_status(self, task_id: str) -> TaskInfo | None:
-        """
-        获取任务状态。
-
-        Args:
-            task_id: 任务 ID
-
-        Returns:
-            TaskInfo 或 None（任务不存在）
-        """
+        """获取任务状态。"""
         with self._lock:
             return self.tasks.get(task_id)
 
     def cancel(self, task_id: str) -> bool:
-        """
-        取消任务（仅对未开始的任务有效）。
-
-        Args:
-            task_id: 任务 ID
-
-        Returns:
-            是否成功取消
-        """
+        """取消任务（仅对未开始的任务有效）。"""
         future = self.futures.get(task_id)
         if not future:
             return False
@@ -172,12 +118,7 @@ class BackgroundTaskManager:
         return cancelled
 
     def list_tasks(self) -> list[TaskInfo]:
-        """
-        列出所有任务。
-
-        Returns:
-            任务列表（按创建时间倒序）
-        """
+        """列出所有任务。"""
         with self._lock:
             return sorted(
                 self.tasks.values(),
@@ -186,13 +127,7 @@ class BackgroundTaskManager:
             )
 
     def shutdown(self, wait: bool = True, timeout: float | None = None) -> None:
-        """
-        关闭管理器（优雅关闭）。
-
-        Args:
-            wait: 是否等待所有任务完成
-            timeout: 等待超时时间（秒，Python 3.12 不支持）
-        """
+        """关闭管理器（优雅关闭）。"""
         self._shutdown = True
         self.executor.shutdown(wait=wait)
 
@@ -215,17 +150,6 @@ def run_in_background(
     name: str | None = None,
     **kwargs,
 ) -> str:
-    """
-    在后台运行函数（便捷函数）。
-
-    Args:
-        func: 要执行的函数
-        *args: 位置参数
-        name: 任务名称
-        **kwargs: 关键字参数
-
-    Returns:
-        task_id: 任务 ID
-    """
+    """在后台运行函数（便捷函数）。"""
     manager = get_manager()
     return manager.submit(func, *args, name=name, **kwargs)

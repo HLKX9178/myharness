@@ -1,20 +1,10 @@
-"""模拟 MCP server（用于测试与演示）。
-
-真实的 MCP transport (stdio/HTTP) 不在本阶段实现。
-这里提供两个进程内 mock server 展示协议边界。
-"""
+"""模拟 MCP server（用于测试与演示）。"""
 
 from myharness.mcp.client import MCPClient
 
 
 def create_mock_docs_server() -> MCPClient:
-    """
-    创建模拟的文档搜索 server。
-
-    提供工具：
-    - search(query): 搜索文档
-    - get_version(): 获取 API 版本
-    """
+    """创建模拟的文档搜索 server。"""
     server = MCPClient("docs")
     server.register(
         tool_defs=[
@@ -44,13 +34,7 @@ def create_mock_docs_server() -> MCPClient:
 
 
 def create_mock_deploy_server() -> MCPClient:
-    """
-    创建模拟的部署管理 server。
-
-    提供工具：
-    - trigger(service): 触发部署
-    - status(service): 查看部署状态
-    """
+    """创建模拟的部署管理 server。"""
     server = MCPClient("deploy")
     server.register(
         tool_defs=[

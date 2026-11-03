@@ -1,17 +1,4 @@
-"""定时调度器（Cron）。
-
-调度任务是**一段提示词**，不是可调用的 Python 对象。这一点决定了重启之后能不能
-恢复：函数在 JSON 里没有可靠的表示（重名、lambda、闭包都无法还原），存个
-`func_name` 再指望新进程里恰好有同名函数注册过，等于把恢复能力押在调用方的自觉上
-——这正是旧实现重启后只打印 "Handler not found" 的原因。提示词本身就是 payload，
-随状态文件一起落盘，新进程读出来就能跑。
-
-职责：
-1. 按 cron 表达式登记任务（同名视为更新，重试不会产生重复任务）
-2. 原子地持久化任务配置
-3. 到期时把任务交给执行器（默认见 ``runtime/runner.py``）
-4. 记录每次运行的状态与结果，供 ``list_tasks`` 与排障使用
-"""
+"""定时调度器（Cron）。"""
 
 import json
 import os
@@ -36,12 +23,7 @@ STATUS_INTERRUPTED = "interrupted"
 
 @dataclass
 class ScheduledTask:
-    """一条定时任务。
-
-    ``prompt`` 是任务的全部内容：到期时在一个全新的 agent 会话里作为用户输入
-    执行。``workspace`` 记录任务创建时的工作目录，使隔离的 TeamAgent 也能登记
-    落在自己目录里的任务。
-    """
+    """一条定时任务。"""
 
     task_id: str
     name: str
@@ -59,20 +41,12 @@ class ScheduledTask:
 
 
 def _log(message: str) -> None:
-    """调度器日志。
-
-    常驻进程的输出常被重定向到文件或管道，默认的块缓冲会让日志迟迟不落盘，
-    出问题时看不到现场；每次 flush 一行的开销可以忽略。
-    """
+    """调度器日志。"""
     print(message, flush=True)
 
 
 def _next_run_after(cron_expr: str, base: datetime) -> str:
-    """计算 base 之后的下一次触发时间。
-
-    Raises:
-        ValueError: cron 表达式非法
-    """
+    """计算 base 之后的下一次触发时间。"""
     try:
         return croniter(cron_expr, base).get_next(datetime).isoformat()
     except Exception as exc:
@@ -80,26 +54,14 @@ def _next_run_after(cron_expr: str, base: datetime) -> str:
 
 
 class Scheduler:
-    """
-    定时调度器。
-
-    使用 croniter 解析 cron 表达式，在独立线程中轮询。构造时自动加载已有状态，
-    因此进程重启后无需任何额外调用就能接上原来的任务。
-    """
+    """定时调度器。"""
 
     def __init__(
         self,
         state_file: Path,
         executor: Callable[[ScheduledTask], Any] | None = None,
     ):
-        """
-        初始化调度器。
-
-        Args:
-            state_file: 状态持久化文件路径
-            executor: 执行器；None 时延迟到首次执行才导入默认实现。
-                显式传入使调度器可以脱离模型单独测试。
-        """
+        """初始化调度器。"""
         self.state_file = Path(state_file)
         self.executor = executor
         self.tasks: dict[str, ScheduledTask] = {}
@@ -122,26 +84,7 @@ class Scheduler:
         workspace: str | Path | None = None,
         enabled: bool = True,
     ) -> str:
-        """
-        添加或更新一条定时任务。
-
-        以 name 作为身份：同名任务再次登记视为**更新**（改 cron、改提示词、
-        重新启用），而不是再排一条。模型重试或人反复执行同一条命令都不会
-        攒出一堆重复任务。
-
-        Args:
-            name: 任务名称（唯一）
-            cron_expr: Cron 表达式（标准 5 字段格式）
-            prompt: 到期时交给 agent 的提示词
-            workspace: 任务执行时的工作目录；None 表示仓库根
-            enabled: 是否启用
-
-        Returns:
-            task_id: 任务 ID
-
-        Raises:
-            ValueError: cron 表达式非法，或提示词为空
-        """
+        """添加或更新一条定时任务。"""
         name = (name or "").strip()
         if not name:
             raise ValueError("Task name must not be empty")
@@ -183,15 +126,7 @@ class Scheduler:
             return task.task_id
 
     def cancel(self, ref: str) -> bool:
-        """
-        取消任务（接受 task_id 或 name）。
-
-        Args:
-            ref: 任务 ID 或名称
-
-        Returns:
-            是否真的删掉了任务
-        """
+        """取消任务（接受 task_id 或 name）。"""
         self._refresh_from_disk()
 
         with self._lock:
@@ -210,12 +145,7 @@ class Scheduler:
             return self._find(ref)
 
     def list_tasks(self) -> list[ScheduledTask]:
-        """
-        列出所有调度任务（按下次触发时间排序，未启用的排在最后）。
-
-        Returns:
-            任务列表
-        """
+        """列出所有调度任务（按下次触发时间排序，未启用的排在最后）。"""
         with self._lock:
             return sorted(
                 self.tasks.values(),
@@ -242,15 +172,7 @@ class Scheduler:
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        """
-        停止调度器。
-
-        已经在后台执行的任务不会被中断（它们在线程池里），调用方若要等它们
-        结束，应随后对 ``runtime.background.get_manager()`` 调用 ``shutdown``。
-
-        Args:
-            timeout: 等待调度线程退出的超时时间（秒）
-        """
+        """停止调度器。"""
         if not self._running:
             return
 
@@ -270,17 +192,7 @@ class Scheduler:
             self._stop_event.wait(1.0)
 
     def run_pending(self, now: datetime | None = None) -> list[str]:
-        """
-        执行所有到期任务。
-
-        与线程解耦，便于测试；``_run_loop`` 每秒调用一次。
-
-        Args:
-            now: 当前时间（测试用），None 表示真实时间
-
-        Returns:
-            本轮触发并已提交的任务 ID 列表
-        """
+        """执行所有到期任务。"""
         now = now or datetime.now()
 
         # 常驻调度器和交互式会话是两个进程，各自持有一份内存状态。谁后保存谁
@@ -320,14 +232,7 @@ class Scheduler:
         return [task.task_id for task in runnable]
 
     def _advance(self, task: ScheduledTask, now: datetime) -> bool:
-        """把任务推进到下一次触发（调用方需持锁）。
-
-        先推进再执行：即使这一轮执行失败或进程被杀，也不会在同一分钟内
-        反复触发同一条任务。
-
-        Returns:
-            是否应该执行这一轮（cron 失效的任务会被禁用并返回 False）
-        """
+        """把任务推进到下一次触发（调用方需持锁）。"""
         task.last_run = now.isoformat()
         task.last_status = STATUS_RUNNING
         try:
@@ -386,11 +291,7 @@ class Scheduler:
         result: str | None = None,
         session_id: str | None = None,
     ) -> None:
-        """写回一次运行的结果并落盘。
-
-        按 task_id 重新取任务，不用调用方传进来的对象：执行期间可能已经与磁盘
-        对齐过，旧对象可能已不在 ``self.tasks`` 里，直接改它就等于丢结果。
-        """
+        """写回一次运行的结果并落盘。"""
         with self._lock:
             current = self.tasks.get(task.task_id)
             if current is None:
@@ -411,11 +312,7 @@ class Scheduler:
     # ---------- 持久化 ----------
 
     def _save_state(self) -> None:
-        """原子地持久化调度状态（调用方需持锁）。
-
-        直接覆盖写会在「写了一半被杀」时留下半截 JSON，下次启动加载失败、
-        所有任务一起消失。先写临时文件再 replace，最坏情况是旧文件仍然完整。
-        """
+        """原子地持久化调度状态（调用方需持锁）。"""
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         data = {task_id: asdict(task) for task_id, task in self.tasks.items()}
 
@@ -435,13 +332,7 @@ class Scheduler:
             return None
 
     def _refresh_from_disk(self) -> None:
-        """把别的进程写入的变更合并进来。
-
-        常驻的 ``--run-jobs`` 与交互式会话是两个进程：用户在会话里登记的任务，
-        常驻进程原先要重启才看得见，而它下一次保存还会把这条任务抹掉。这里按
-        task_id 以磁盘为准做一次对齐，但**保留正在执行的任务**的内存状态 ——
-        磁盘上它还是 running，不需要覆盖。
-        """
+        """把别的进程写入的变更合并进来。"""
         stamp = self._file_stamp()
         if stamp is None or stamp == self._stamp:
             return
@@ -510,19 +401,13 @@ class Scheduler:
         return loaded
 
 
-# ============================================================
-# 全局单例
-# ============================================================
+# ---- 全局单例 ----
 
 _scheduler: Scheduler | None = None
 
 
 def default_state_file() -> Path:
-    """默认状态文件：``.myharness/schedules.json``。
-
-    延迟导入 config：runtime 是纯库，不应该在 import 期就要求模型凭据齐全
-    （config 导入时会校验 API key）。
-    """
+    """默认状态文件：``.myharness/schedules.json``。"""
     from myharness.config import SCHEDULE_STATE
 
     return SCHEDULE_STATE
@@ -536,15 +421,7 @@ def _default_executor() -> Callable[[ScheduledTask], Any]:
 
 
 def get_scheduler(state_file: Path | None = None) -> Scheduler:
-    """
-    获取全局调度器（首次调用时不传 state_file 也可用）。
-
-    Args:
-        state_file: 状态文件路径；None 时使用 ``.myharness/schedules.json``
-
-    Returns:
-        Scheduler 实例（已加载磁盘上的已有任务）
-    """
+    """获取全局调度器（首次调用时不传 state_file 也可用）。"""
     global _scheduler
     if _scheduler is None:
         _scheduler = Scheduler(state_file or default_state_file())
@@ -563,16 +440,5 @@ def schedule_task(
     prompt: str,
     workspace: str | Path | None = None,
 ) -> str:
-    """
-    添加定时任务（便捷函数）。
-
-    Args:
-        name: 任务名称
-        cron_expr: Cron 表达式
-        prompt: 到期时交给 agent 的提示词
-        workspace: 任务执行时的工作目录
-
-    Returns:
-        task_id: 任务 ID
-    """
+    """添加定时任务（便捷函数）。"""
     return get_scheduler().schedule(name, cron_expr, prompt, workspace=workspace)

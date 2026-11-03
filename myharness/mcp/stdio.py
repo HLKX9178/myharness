@@ -1,12 +1,4 @@
-"""MCP stdio 传输层。
-
-通过 stdin/stdout 与外部 MCP server 进程通信。
-
-协议：
-- 请求和响应都是 JSON-RPC 2.0 格式
-- 每条消息占一行（换行分隔）
-- server 通过 subprocess 启动
-"""
+"""MCP stdio 传输层。"""
 
 import json
 import platform
@@ -18,24 +10,10 @@ from myharness.mcp.client import MCPClient
 
 
 class StdioTransport:
-    """
-    MCP stdio 传输层。
-
-    负责：
-    1. 启动 server 进程
-    2. 发送 JSON-RPC 请求
-    3. 接收 JSON-RPC 响应
-    4. 进程生命周期管理
-    """
+    """MCP stdio 传输层。"""
 
     def __init__(self, command: list[str], cwd: Path | None = None):
-        """
-        初始化传输层。
-
-        Args:
-            command: server 启动命令（例如 ["node", "server.js"]）
-            cwd: 工作目录
-        """
+        """初始化传输层。"""
         self.command = command
         self.cwd = cwd
         self.process: subprocess.Popen | None = None
@@ -79,19 +57,7 @@ class StdioTransport:
             self.process = None
 
     def send_request(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        """
-        发送 JSON-RPC 请求并等待响应。
-
-        Args:
-            method: 方法名（例如 "tools/list"）
-            params: 参数字典
-
-        Returns:
-            响应结果
-
-        Raises:
-            RuntimeError: 传输未启动、进程已退出、或响应格式错误
-        """
+        """发送 JSON-RPC 请求并等待响应。"""
         if self.process is None:
             raise RuntimeError("Transport not started")
 
@@ -147,20 +113,7 @@ def create_stdio_client(
     command: list[str],
     cwd: Path | None = None,
 ) -> MCPClient:
-    """
-    创建通过 stdio 连接的 MCP client。
-
-    Args:
-        name: Server 名称
-        command: 启动命令（例如 ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/path"]）
-        cwd: 工作目录
-
-    Returns:
-        已连接的 MCPClient
-
-    Raises:
-        RuntimeError: 连接失败或工具发现失败
-    """
+    """创建通过 stdio 连接的 MCP client。"""
     transport = StdioTransport(command, cwd)
     transport.start()
 

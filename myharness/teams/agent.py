@@ -1,17 +1,4 @@
-"""TeamAgent：多 Agent 协作的 Agent 封装。
-
-核心功能：
-1. 独立的工作目录（隔离文件操作）
-2. 独立的上下文（messages 列表）
-3. 任务认领与执行
-4. 消息收发
-
-设计：
-- 每个 TeamAgent 包装现有的 agent_loop
-- 工作目录：{team_dir}/{agent_id}/workspace/
-- 会话目录：{team_dir}/{agent_id}/sessions/
-- workspace 通过显式参数传递，不再使用全局状态
-"""
+"""TeamAgent：多 Agent 协作的 Agent 封装。"""
 
 from pathlib import Path
 from typing import Any
@@ -24,15 +11,7 @@ from myharness.teams.messaging import MessageQueue
 
 
 class TeamAgent:
-    """
-    团队 Agent 封装。
-
-    每个 Agent 有：
-    - 独立的工作目录（文件隔离）
-    - 独立的上下文（messages 隔离）
-    - 任务认领与执行能力
-    - 消息收发能力
-    """
+    """团队 Agent 封装。"""
 
     def __init__(
         self,
@@ -41,15 +20,7 @@ class TeamAgent:
         taskboard: TaskBoard,
         message_queue: MessageQueue,
     ):
-        """
-        初始化 TeamAgent。
-
-        Args:
-            agent_id: Agent ID（唯一标识）
-            team_dir: 团队目录
-            taskboard: 共享任务板
-            message_queue: 消息队列
-        """
+        """初始化 TeamAgent。"""
         self.agent_id = agent_id
         self.team_dir = team_dir
         self.taskboard = taskboard
@@ -74,28 +45,14 @@ class TeamAgent:
         self.session_dir.mkdir(parents=True, exist_ok=True)
 
     def claim_and_execute(self) -> dict[str, Any]:
-        """
-        认领并执行一个任务。
-
-        工作流：
-        1. 从任务板认领任务
-        2. 准备上下文
-        3. 在独立工作目录执行 agent_loop（通过显式参数传递 workspace）
-        4. 标记任务完成/失败
-
-        Returns:
-            执行结果：{"success": bool, "task_id": str, "result": Any}
-        """
+        """认领并执行一个任务。"""
         # 1. 认领任务
         task = self.taskboard.claim_task(self.agent_id)
         if not task:
             return {"success": False, "message": "No tasks available"}
 
-        # 2. 准备上下文
-        #
-        # 走与交互式会话同一条记忆注入路径（UserPromptSubmit）。worker 之前是
-        # 靠 system prompt 里的召回拿到记忆的，那条路因为前缀缓存已经移除；
-        # 注入只发生在**新建的这条消息**上，不会作废任何已有前缀。
+        # 2. 准备上下文。记忆注入走 UserPromptSubmit，只作用于这条新消息，
+        #    不会像 system prompt 那样作废前缀缓存。
         task_prompt = f"Task: {task.title}\n\n{task.description}"
         submitted = submit_user_prompt(task_prompt)
         if isinstance(submitted, Block):
@@ -132,11 +89,8 @@ class TeamAgent:
                     "error": reason if marked else "claim lost: task was reclaimed",
                 }
 
-            # 5. 标记任务完成
-            # 返回 False 说明认领已经失效：执行时间超过 timeout_seconds，
-            # 任务被别的 worker 当作「崩溃遗留」接管了。本次副作用已经
-            # 落在 workspace 里，无法回收，但结果不能再写进任务板 ——
-            # 否则会用迟到的结果覆盖接管者的状态。
+            # 5. 标记任务完成。返回 False 说明认领已失效（执行超时、任务被
+            #    别的 worker 接管）：副作用收不回来，但结果不能再覆盖接管者。
             completed = self.taskboard.complete_task(
                 task.task_id, self.agent_id, result
             )
@@ -169,13 +123,7 @@ class TeamAgent:
 
     @staticmethod
     def _extract_last_reply(messages: list) -> str | None:
-        """取最后一条 assistant 消息的文本内容。
-
-        agent_loop 在写回 messages 之前会把 content block 归一成 dict
-        （`block.model_dump()`），所以这里必须按 dict 解析。早期实现用
-        `getattr(block, "type")` 读属性，对 dict 永远取不到值 —— 表现为
-        任务正常完成，但 result 恒为 None。
-        """
+        """取最后一条 assistant 消息的文本内容。"""
         for msg in reversed(messages):
             if msg.get("role") != "assistant":
                 continue
@@ -196,28 +144,11 @@ class TeamAgent:
         return None
 
     def send_message(self, to_agent: str, content: Any) -> str:
-        """
-        发送消息给其他 Agent。
-
-        Args:
-            to_agent: 目标 Agent ID
-            content: 消息内容
-
-        Returns:
-            message_id: 消息 ID
-        """
+        """发送消息给其他 Agent。"""
         return self.message_queue.send(self.agent_id, to_agent, content)
 
     def receive_messages(self, limit: int = 10) -> list:
-        """
-        接收消息。
-
-        Args:
-            limit: 最多接收消息数
-
-        Returns:
-            消息列表
-        """
+        """接收消息。"""
         messages = self.message_queue.receive(self.agent_id, limit)
 
         # 自动确认（简化版）
@@ -227,12 +158,7 @@ class TeamAgent:
         return messages
 
     def get_status(self) -> dict[str, Any]:
-        """
-        获取 Agent 状态。
-
-        Returns:
-            状态字典
-        """
+        """获取 Agent 状态。"""
         return {
             "agent_id": self.agent_id,
             "workspace": str(self.workspace),

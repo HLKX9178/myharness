@@ -1,11 +1,4 @@
-"""可观测性 Hook：工具日志、大输出告警、会话小结。
-
-这些都是**横切关注点**。按 AGENTS.md 契约 6，它们挂在 hook 上，
-而不是写进 agent_loop —— 这样 Loop 才能保持干净。
-
-本模块不导入 config，以免形成 config -> bootstrap -> observability -> config
-的循环依赖。
-"""
+"""可观测性 hook：工具日志、大输出告警、会话小结。"""
 
 from typing import Any
 

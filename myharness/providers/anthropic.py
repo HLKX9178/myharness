@@ -34,17 +34,7 @@ class AnthropicProvider(BaseProvider):
         base_url: str | None = None,
         timeout: float | None = None,
     ):
-        """
-        初始化 Anthropic Provider。
-
-        Args:
-            model: 模型名称（默认 Claude 3.5 Sonnet）
-            api_key: API 密钥（默认从环境变量读取）
-            base_url: 自定义端点（如智谱 GLM）；None 时用官方端点。
-                      做成参数而不是让调用方替换 client —— 否则这条支路会
-                      悄悄丢掉超时与 max_retries 设置。
-            timeout: 单次请求超时秒数；None 时读 REQUEST_TIMEOUT_SECONDS
-        """
+        """base_url 做成参数而不是替换 client，否则会悄悄丢掉超时与重试设置。"""
         self.model = model
         self.request_timeout = resolve_request_timeout(timeout)
         self.client = Anthropic(
@@ -64,18 +54,7 @@ class AnthropicProvider(BaseProvider):
         max_tokens: int,
         on_text: Callable[[str], None] | None = None,
     ) -> Any:
-        """
-        调用 Anthropic Messages API。
-
-        Args:
-            on_text: 文本分片回调；None 表示不流式（返回值完全相同）
-
-        Returns:
-            Anthropic Response 对象（包含 content, usage 等）
-
-        Raises:
-            ProviderError: 调用失败（SDK 异常不会穿出本方法）
-        """
+        """调用 Messages API；on_text 为 None 时不流式。"""
         if on_text is None:
             return self._with_retry(
                 lambda: self.client.messages.create(
@@ -99,15 +78,7 @@ class AnthropicProvider(BaseProvider):
         system: str,
         max_tokens: int,
     ) -> Any:
-        """流式取一次响应。
-
-        SDK 的 `messages.stream()` 负责把 content_block_delta 拼回一条完整
-        Message（含 tool_use 的 input），所以这里只需转发文本 + 取终态 ——
-        与非流式路径返回的是同一个对象类型。
-
-        首片之前失败按原异常抛给 `_with_retry`（可重试）；已经输出过内容再失败
-        就转成不可重试的 ProviderError —— 屏幕上的字收不回来，重试只会重复。
-        """
+        """流式取一次响应：转发文本，返回与非流式同型的 Message。"""
         emitted = False
         try:
             with self.client.messages.stream(
@@ -137,11 +108,7 @@ class AnthropicProvider(BaseProvider):
         return self.model
 
     def _classify_error(self, exc: BaseException) -> ProviderError:
-        """把 anthropic SDK 的异常翻译成 ProviderError。
-
-        顺序有讲究：APITimeoutError 是 APIConnectionError 的子类，
-        必须先判断超时，否则超时会被描述成「连接失败」。
-        """
+        """翻译 SDK 异常。APITimeoutError 是 APIConnectionError 的子类，必须先判超时。"""
         if isinstance(exc, APITimeoutError):
             return ProviderError(
                 "请求超时",

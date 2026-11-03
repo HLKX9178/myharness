@@ -1,16 +1,4 @@
-"""TaskBoard：共享任务队列。
-
-核心功能：
-1. 任务创建与持久化（JSON Lines 格式）
-2. 原子 claim 操作（单个 Agent 认领任务）
-3. 超时检测与重新认领（崩溃恢复）
-4. 任务状态查询
-
-设计约束：
-- 所有状态变更必须立即写入磁盘（容错）
-- claim 操作必须是原子的（避免竞态）
-- 超时任务能被其他 Agent 接管
-"""
+"""TaskBoard：共享任务队列。"""
 
 import json
 import threading
@@ -49,20 +37,7 @@ class Task:
 
 
 class TaskBoard:
-    """
-    共享任务队列（多 Agent 协作）。
-
-    持久化格式：JSON Lines，每行一个任务的最新状态。
-
-    并发模型：
-    - **进程内**用 ``threading.Lock`` 互斥（同进程多线程共享一个实例）。
-    - **跨进程**用 ``FileLock``（``.locks/<hash>.lock``）互斥。worker 是
-      ``spawn`` 出来的独立进程，各自构造自己的 TaskBoard，进程内的锁对它们
-      毫无约束 —— 早期版本只有进程内锁，两个 worker 会同时读到同一个 PENDING
-      任务、各自写入 CLAIMED，于是同一任务被执行两次、工作区被写两遍。
-    - 所有「读 → 改 → 写」都必须在同一个 ``_guard()`` 里完成，否则仍是
-      TOCTOU 竞态。
-    """
+    """共享任务队列（多 Agent 协作）。"""
 
     def __init__(
         self,
@@ -70,14 +45,7 @@ class TaskBoard:
         timeout_seconds: int = 300,
         lock_timeout: float = 10.0,
     ):
-        """
-        初始化任务板。
-
-        Args:
-            board_file: 任务板文件路径（JSON Lines）
-            timeout_seconds: 任务超时时间（秒）。超时后任务可被重新认领。
-            lock_timeout: 跨进程锁的最长等待时间（秒）
-        """
+        """初始化任务板。"""
         self.board_file = Path(board_file)
         self.timeout_seconds = timeout_seconds
         self._lock = threading.Lock()
@@ -86,15 +54,7 @@ class TaskBoard:
 
     @contextmanager
     def _guard(self) -> Iterator[None]:
-        """进程内 + 跨进程双重互斥。
-
-        两层锁缺一不可，所以顺序固定为「先进程内、后跨进程」：
-
-        - 只有进程内锁 → 独立进程之间完全不互斥（本 bug 的成因）。
-        - 只有文件锁 → 同进程的多个线程会在文件锁上互相等待，本该并行的
-          读操作被串行化；而且 flock 的互斥粒度是 open file description，
-          对 fork 出来的子进程不成立，靠不住。
-        """
+        """进程内 + 跨进程双重互斥。"""
         with self._lock:
             with FileLock(
                 self.board_file.parent,
@@ -104,27 +64,13 @@ class TaskBoard:
                 yield
 
     def _ensure_file(self) -> None:
-        """确保文件存在。
-
-        用 ``touch(exist_ok=True)`` 而不是 ``write_text("")``：后者是截断写，
-        两个 worker 同时启动、都判断到文件不存在时，后到的那个会把对方
-        刚建好的任务板清空。
-        """
+        """确保文件存在。"""
         self.board_file.parent.mkdir(parents=True, exist_ok=True)
         if not self.board_file.exists():
             self.board_file.touch(exist_ok=True)
 
     def create_task(self, title: str, description: str) -> str:
-        """
-        创建新任务。
-
-        Args:
-            title: 任务标题
-            description: 任务描述
-
-        Returns:
-            task_id: 任务 ID
-        """
+        """创建新任务。"""
         task_id = f"task_{uuid.uuid4().hex[:12]}"
 
         task = Task(
@@ -140,20 +86,7 @@ class TaskBoard:
         return task_id
 
     def claim_task(self, agent_id: str) -> Task | None:
-        """
-        认领一个待处理任务（原子操作）。
-
-        规则：
-        1. 优先认领 PENDING 任务
-        2. 如果没有 PENDING，查找超时的 CLAIMED 任务
-        3. 返回认领成功的任务，如果没有可用任务返回 None
-
-        Args:
-            agent_id: Agent ID
-
-        Returns:
-            认领成功的任务，或 None
-        """
+        """认领一个待处理任务（原子操作）。"""
         # 读、选、写必须在同一把锁内：拆开做就是 TOCTOU ——
         # 两个 worker 都读到 PENDING、都认为该由自己执行。
         with self._guard():
@@ -188,17 +121,7 @@ class TaskBoard:
         agent_id: str,
         result: Any = None,
     ) -> bool:
-        """
-        标记任务为完成。
-
-        Args:
-            task_id: 任务 ID
-            agent_id: Agent ID（必须是认领者）
-            result: 任务结果
-
-        Returns:
-            是否成功完成
-        """
+        """标记任务为完成。"""
         with self._guard():
             tasks = self._load_all_tasks()
             task = tasks.get(task_id)
@@ -223,17 +146,7 @@ class TaskBoard:
         agent_id: str,
         error: str,
     ) -> bool:
-        """
-        标记任务为失败。
-
-        Args:
-            task_id: 任务 ID
-            agent_id: Agent ID（必须是认领者）
-            error: 错误信息
-
-        Returns:
-            是否成功标记
-        """
+        """标记任务为失败。"""
         with self._guard():
             tasks = self._load_all_tasks()
             task = tasks.get(task_id)
@@ -252,29 +165,13 @@ class TaskBoard:
             return True
 
     def get_task(self, task_id: str) -> Task | None:
-        """
-        获取任务详情。
-
-        Args:
-            task_id: 任务 ID
-
-        Returns:
-            Task 或 None
-        """
+        """获取任务详情。"""
         with self._guard():
             tasks = self._load_all_tasks()
             return tasks.get(task_id)
 
     def list_tasks(self, status: TaskStatus | None = None) -> list[Task]:
-        """
-        列出任务。
-
-        Args:
-            status: 过滤状态（None 表示全部）
-
-        Returns:
-            任务列表（按创建时间倒序）
-        """
+        """列出任务。"""
         with self._guard():
             tasks = self._load_all_tasks()
             result = list(tasks.values())
@@ -285,16 +182,7 @@ class TaskBoard:
             return sorted(result, key=lambda t: t.created_at, reverse=True)
 
     def _load_all_tasks(self) -> dict[str, Task]:
-        """
-        从磁盘加载所有任务（最新状态）。
-
-        JSON Lines 格式：每行一个任务的状态快照。
-        同一个 task_id 可能出现多次（状态变更历史）。
-        只保留最后一次出现的状态。
-
-        Returns:
-            {task_id: Task} 映射
-        """
+        """从磁盘加载所有任务（最新状态）。"""
         tasks: dict[str, Task] = {}
 
         if not self.board_file.exists():
@@ -324,15 +212,7 @@ class TaskBoard:
         return tasks
 
     def _append_task(self, task: Task) -> None:
-        """
-        追加任务状态到文件（append-only）。
-
-        调用方必须持有 ``self._guard()``：这里只保证「一行写完」，
-        不负责与其他进程的写入排序。
-
-        Args:
-            task: 任务对象
-        """
+        """追加任务状态到文件（append-only）。"""
         data = asdict(task)
         # Enum 转字符串
         data["status"] = task.status.value

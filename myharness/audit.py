@@ -1,7 +1,4 @@
-"""审计日志：记录所有操作的批准/拒绝历史。
-
-用于回答"某次操作是谁在何时批准/拒绝的"（M2 验收标准）。
-"""
+"""审计日志：记录每次权限决策，JSON Lines 格式。"""
 
 import json
 from datetime import datetime
@@ -10,15 +7,9 @@ from typing import Literal
 
 
 class AuditLogger:
-    """审计日志记录器。"""
 
     def __init__(self, log_file: Path):
-        """
-        初始化审计日志。
-
-        Args:
-            log_file: 日志文件路径（JSON Lines 格式）
-        """
+        """log_file: JSON Lines 日志路径。"""
         self.log_file = log_file
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -30,16 +21,7 @@ class AuditLogger:
         reason: str,
         user: str = "system",
     ) -> None:
-        """
-        记录一次安全策略决策。
-
-        Args:
-            action: 操作类型（read_file, bash, write_file 等）
-            target: 操作目标（文件路径、命令等）
-            decision: 决策结果（allowed/denied）
-            reason: 决策原因
-            user: 决策者（默认 system，未来支持人工审批）
-        """
+        """记录一次策略决策。"""
         record = {
             "timestamp": datetime.now().isoformat(),
             "action": action,
@@ -54,16 +36,7 @@ class AuditLogger:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def query_history(self, action: str | None = None, limit: int = 100) -> list[dict]:
-        """
-        查询操作历史。
-
-        Args:
-            action: 筛选特定操作类型（None 表示查询所有）
-            limit: 最多返回多少条记录
-
-        Returns:
-            记录列表（从新到旧）
-        """
+        """按 action 过滤，从新到旧返回最近 limit 条。"""
         if not self.log_file.exists():
             return []
 

@@ -1,14 +1,4 @@
-"""上下文压缩：控制单次请求的输入规模。
-
-两条独立的触发线：
-
-1. **消息条数**（兜底）：短消息攒多了也会变大，但条数不是真正的尺度；
-2. **估算 token 数**（主判据）：一条 4 万字符的 tool_result 抵得上几十条闲聊，
-   按条数压缩会放过它，按 token 才会动手。
-
-压缩不得破坏 tool_use / tool_result 配对（契约 2），所以切点只能落在
-「用户提出新请求」的位置，不能随手切最后 N 条。
-"""
+"""上下文压缩：把单次请求的输入规模控制在预算内。"""
 
 import json
 import re
@@ -21,11 +11,7 @@ _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 def estimate_tokens(text: str) -> int:
-    """估算一段文本的 token 数。
-
-    只用于预算判断，不对外展示。不需要精确：真值由 provider 的 usage 给出，
-    这里要的是「别把 30 万字符的历史当成 3 千 tokens」。
-    """
+    """估算文本 token 数（CJK 按字、ASCII 按 3.5 字符）。"""
     if not text:
         return 0
     cjk = len(_CJK_RE.findall(text))
@@ -59,14 +45,7 @@ class ContextManager:
         target_ratio: float = 0.5,
         max_result_chars: int = 20_000,
     ):
-        """
-        Args:
-            max_messages: 最多保留的消息数（很松的兜底线，正常由 max_tokens 先触发）
-            max_tokens: 单次请求的输入上限；None 表示只按条数压缩
-            trigger_ratio: 估算值超过 max_tokens 的这个比例就压缩
-            target_ratio: 压缩到 max_tokens 的这个比例以下
-            max_result_chars: 单条 tool_result 最多保留的字符数（仅在仍然超限时生效）
-        """
+        """max_messages 只当兜底，主判据是 token 估算。"""
         self.max_messages = max_messages
         self.max_tokens = max_tokens
         self.trigger_ratio = trigger_ratio
@@ -88,13 +67,7 @@ class ContextManager:
         return False
 
     def compress(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """压缩历史，返回新列表（不修改传入的对象）。
-
-        顺序：
-        1. 按 token 丢最早的整轮对话；
-        2. 仍超过条数上限时再按条数收一次；
-        3. 如果一条超大的 tool_result 自己就把预算吃满，截断它。
-        """
+        """压缩历史，返回新列表，不修改传入对象。"""
         if not messages or not self.should_compress(messages):
             return messages
 
@@ -150,12 +123,7 @@ class ContextManager:
         return messages if cut is None else messages[cut:]
 
     def _count_cut(self, messages: list[dict[str, Any]]) -> int | None:
-        """找一个能切的位置：用户请求，且切完不超过 max_messages。
-
-        切点只能往后找 —— 往前回退到上一条用户请求等于什么都没切，会出现
-        「每轮都报压缩、实际一条没少」的空转（实测踩过）。找不到就返回 None：
-        当前这一轮的工具链还在进行中，从中间截断会拆散 tool_use/tool_result。
-        """
+        """按条数找切点：必须落在用户请求上，且切完不超限。"""
         if len(messages) <= self.max_messages:
             return None
 

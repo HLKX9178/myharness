@@ -6,53 +6,20 @@ from myharness.mcp.client import MCPClient, normalize_mcp_name
 
 
 class MCPRegistry:
-    """
-    MCP server 注册表。
-
-    职责：
-    1. 管理已连接的 server
-    2. 组装动态工具池（内置工具 + MCP 工具）
-    3. 检测命名冲突
-
-    权限说明：MCP 工具的宿主侧授权**不在这里**。早期版本为每个 MCP 工具
-    算过 allow / confirm / deny，但 assemble_tool_pool 的返回值没有任何
-    调用方读取它，dispatch 也从不检查 —— 那套策略实际全是默认放行，只起到
-    「看起来有权限控制」的误导作用，已整体移除。真正的工具权限判定在
-    security.permission_hook（PreToolUse），新增策略应当加在那里。
-    """
+    """MCP server 注册表。"""
 
     def __init__(self):
         """初始化注册表。"""
         self.clients: dict[str, MCPClient] = {}
 
     def add_client(self, client: MCPClient) -> None:
-        """
-        添加已连接的 MCP client。
-
-        Args:
-            client: MCPClient 实例
-
-        Raises:
-            ValueError: server 名称已存在
-        """
+        """添加已连接的 MCP client。"""
         if client.name in self.clients:
             raise ValueError(f"MCP server {client.name!r} already connected")
         self.clients[client.name] = client
 
     def register_stdio_server(self, name: str, transport) -> None:
-        """
-        注册 stdio MCP server。
-
-        Args:
-            name: Server 名称
-            transport: StdioTransport 实例
-
-        该方法会：
-        1. 启动 transport（连接到 server 进程）
-        2. 创建 MCPClient
-        3. 发现工具
-        4. 注册到 registry
-        """
+        """注册 stdio MCP server。"""
         from myharness.mcp.stdio import StdioTransport
 
         if not isinstance(transport, StdioTransport):
@@ -127,21 +94,7 @@ class MCPRegistry:
     def assemble_tool_pool(
         self, builtin_tools: list[dict], builtin_handlers: dict[str, callable]
     ) -> tuple[list[dict], dict[str, callable]]:
-        """
-        组装动态工具池（内置 + MCP）。
-
-        Args:
-            builtin_tools: 内置工具定义
-            builtin_handlers: 内置工具 handler
-
-        Returns:
-            (tools, handlers) 二元组：
-            - tools: 合并后的工具定义列表
-            - handlers: 合并后的 handler 字典
-
-        Raises:
-            ValueError: 命名冲突、名称过长、schema 非法
-        """
+        """组装动态工具池（内置 + MCP）。"""
         tools = list(builtin_tools)
         handlers = dict(builtin_handlers)
 
@@ -202,11 +155,7 @@ class MCPRegistry:
         return tools, handlers
 
     def cleanup(self) -> None:
-        """
-        清理所有连接的 MCP client。
-
-        关闭所有 transport 连接，清空注册表。
-        """
+        """清理所有连接的 MCP client。"""
         for client in self.clients.values():
             # 如果 client 有 transport 属性（stdio），关闭它
             if hasattr(client, 'transport'):
@@ -228,16 +177,7 @@ def get_registry() -> MCPRegistry:
 
 
 def connect_mcp(name: str, client: MCPClient) -> str:
-    """
-    连接 MCP server（供模型调用的工具）。
-
-    Args:
-        name: Server 名称
-        client: 已初始化的 MCPClient
-
-    Returns:
-        连接结果描述（契约 1：永远返回字符串）
-    """
+    """连接 MCP server（供模型调用的工具）。"""
     registry = get_registry()
     try:
         registry.add_client(client)
@@ -253,15 +193,6 @@ def connect_mcp(name: str, client: MCPClient) -> str:
 def assemble_tool_pool(
     builtin_tools: list[dict], builtin_handlers: dict[str, callable]
 ) -> tuple[list[dict], dict[str, callable]]:
-    """
-    组装动态工具池（便捷函数）。
-
-    Args:
-        builtin_tools: 内置工具定义
-        builtin_handlers: 内置工具 handler
-
-    Returns:
-        (tools, handlers) 二元组
-    """
+    """组装动态工具池（便捷函数）。"""
     registry = get_registry()
     return registry.assemble_tool_pool(builtin_tools, builtin_handlers)

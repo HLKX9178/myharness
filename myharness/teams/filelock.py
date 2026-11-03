@@ -1,15 +1,4 @@
-"""FileLock：并发文件修改保护。
-
-核心功能：
-1. 跨平台文件锁（Windows msvcrt / Unix fcntl）
-2. 上下文管理器（with 语句）
-3. 自动超时与释放
-
-设计：
-- 锁文件：{workspace}/.locks/{file_hash}.lock
-- 支持 Windows 和 Unix 两套 API
-- 获取锁失败时抛出异常
-"""
+"""FileLock：并发文件修改保护。"""
 
 import hashlib
 import platform
@@ -19,14 +8,7 @@ from typing import Optional
 
 
 class FileLock:
-    """
-    文件锁（跨平台）。
-
-    用法：
-        with FileLock(workspace, "path/to/file.py"):
-            # 独占访问该文件
-            ...
-    """
+    """文件锁（跨平台）。"""
 
     def __init__(
         self,
@@ -34,14 +16,7 @@ class FileLock:
         file_path: str,
         timeout: float = 10.0,
     ):
-        """
-        初始化文件锁。
-
-        Args:
-            workspace: 工作区根目录
-            file_path: 要锁定的文件路径（相对于 workspace）
-            timeout: 获取锁的超时时间（秒）
-        """
+        """初始化文件锁。"""
         self.workspace = workspace
         self.file_path = file_path
         self.timeout = timeout
@@ -62,13 +37,7 @@ class FileLock:
         self.release()
 
     def acquire(self) -> None:
-        """
-        获取锁。
-
-        Raises:
-            TimeoutError: 超时未获取到锁
-            OSError: 锁定失败
-        """
+        """获取锁。"""
         self.lock_dir.mkdir(parents=True, exist_ok=True)
 
         start_time = time.time()
@@ -107,16 +76,7 @@ class FileLock:
             self._lock_handle = None
 
     def _acquire_windows(self) -> None:
-        """Windows 平台获取锁（msvcrt.locking）。
-
-        用 ``a+b`` 而非 ``w`` 打开：``w`` 每次都会 truncate 锁文件，
-        而其它进程正持有同一文件的区域锁时，截断会让锁定区域凭空消失，
-        持锁方释放时拿到的是 EACCES，只能靠 close 兜底。
-
-        msvcrt.locking 从**文件当前位置**开始锁，因此必须 seek(0)：
-        否则不同进程的文件指针落在不同位置，锁的根本不是同一段字节，
-        互斥会静默失效。
-        """
+        """Windows 平台获取锁（msvcrt.locking）。"""
         import msvcrt
 
         handle = open(self.lock_file, "a+b")

@@ -1,20 +1,4 @@
-"""技能：按需加载的能力说明。
-
-两段式加载，保证 prompt 不随技能数量线性膨胀（M3 验收）：
-
-  1. system prompt 只放目录：每个技能一行「名字: 描述」
-  2. 模型判断任务匹配时调用 load_skill(name)，全文以 tool_result 进入上下文
-
-技能文件是带 frontmatter 的 Markdown：
-
-    ---
-    name: code_review
-    description: 一句话说明何时使用
-    ---
-    正文……
-
-load_skill 只按名字查目录，从不拼接模型给的路径，因此不存在路径穿越。
-"""
+"""技能：两段式按需加载 —— system prompt 只放目录，全文由 load_skill 取。"""
 
 from pathlib import Path
 from typing import Callable

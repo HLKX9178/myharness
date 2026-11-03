@@ -1,16 +1,4 @@
-"""Agent 进程管理器。
-
-核心功能：
-1. 启动多个 Agent 进程
-2. 监控进程状态
-3. 优雅关闭所有 Agent
-4. 崩溃检测与恢复
-
-设计：
-- 使用 multiprocessing.Process 创建独立进程
-- 每个 Agent 有独立的工作目录（workspace）
-- 通过共享文件系统通信（TaskBoard / MessageQueue）
-"""
+"""Agent 进程管理器。"""
 
 import multiprocessing
 import time
@@ -23,15 +11,7 @@ from myharness.teams.worker import run_worker
 
 
 class AgentManager:
-    """
-    管理多个 Agent 进程的生命周期。
-
-    职责：
-    1. 创建共享基础设施（TaskBoard / MessageQueue）
-    2. 启动 N 个 Agent 进程
-    3. 监控进程状态
-    4. 优雅关闭
-    """
+    """管理多个 Agent 进程的生命周期。"""
 
     def __init__(
         self,
@@ -40,15 +20,7 @@ class AgentManager:
         poll_interval: float = 1.0,
         timeout_seconds: int = 300,
     ):
-        """
-        初始化 Agent 管理器。
-
-        Args:
-            team_dir: 团队目录
-            num_agents: Agent 数量
-            poll_interval: 轮询间隔（秒）
-            timeout_seconds: 任务超时时间（秒）
-        """
+        """初始化 Agent 管理器。"""
         self.team_dir = Path(team_dir)
         self.num_agents = num_agents
         self.poll_interval = poll_interval
@@ -68,15 +40,7 @@ class AgentManager:
         self.message_queue = MessageQueue(self.team_dir / "messages")
 
     def spawn_agent(self, agent_id: str) -> multiprocessing.Process:
-        """
-        创建并启动一个 Agent 进程。
-
-        Args:
-            agent_id: Agent ID
-
-        Returns:
-            Process 对象
-        """
+        """创建并启动一个 Agent 进程。"""
         process = multiprocessing.Process(
             target=run_worker,
             args=(agent_id, self.team_dir, self.poll_interval, self.timeout_seconds),
@@ -95,12 +59,7 @@ class AgentManager:
             print(f"  - {agent_id} 已启动 (PID: {self.processes[agent_id].pid})")
 
     def stop_team(self, timeout: float = 5.0) -> None:
-        """
-        停止所有 Agent 进程（优雅关闭）。
-
-        Args:
-            timeout: 等待进程退出的超时时间（秒）
-        """
+        """停止所有 Agent 进程（优雅关闭）。"""
         print(f"停止 {len(self.processes)} 个 Agent...")
 
         for agent_id, process in self.processes.items():
@@ -127,12 +86,7 @@ class AgentManager:
         print("所有 Agent 已停止")
 
     def get_status(self) -> dict[str, Any]:
-        """
-        获取所有 Agent 的状态。
-
-        Returns:
-            状态字典
-        """
+        """获取所有 Agent 的状态。"""
         alive_count = sum(1 for p in self.processes.values() if p.is_alive())
 
         return {
@@ -150,15 +104,7 @@ class AgentManager:
         }
 
     def kill_agent(self, agent_id: str) -> bool:
-        """
-        杀死指定的 Agent 进程（用于测试崩溃恢复）。
-
-        Args:
-            agent_id: Agent ID
-
-        Returns:
-            是否成功杀死
-        """
+        """杀死指定的 Agent 进程（用于测试崩溃恢复）。"""
         process = self.processes.get(agent_id)
         if not process or not process.is_alive():
             return False
@@ -173,16 +119,7 @@ class AgentManager:
         check_interval: float = 1.0,
         timeout: float | None = None,
     ) -> bool:
-        """
-        等待所有任务完成。
-
-        Args:
-            check_interval: 检查间隔（秒）
-            timeout: 超时时间（秒，None 表示无限等待）
-
-        Returns:
-            是否在超时内完成（True）或超时（False）
-        """
+        """等待所有任务完成。"""
         start_time = time.time()
 
         while True:
@@ -205,12 +142,7 @@ class AgentManager:
             time.sleep(check_interval)
 
     def restart_dead_agents(self) -> int:
-        """
-        重启已死亡的 Agent 进程。
-
-        Returns:
-            重启的 Agent 数量
-        """
+        """重启已死亡的 Agent 进程。"""
         restarted = 0
 
         for agent_id, process in list(self.processes.items()):
@@ -227,13 +159,7 @@ class AgentManager:
         check_interval: float = 5.0,
         duration: float | None = None,
     ) -> None:
-        """
-        监控 Agent 状态并自动重启死亡的 Agent（守护模式）。
-
-        Args:
-            check_interval: 检查间隔（秒）
-            duration: 运行时长（秒，None 表示无限运行）
-        """
+        """监控 Agent 状态并自动重启死亡的 Agent（守护模式）。"""
         print(f"启动监控模式（检查间隔 {check_interval}s）")
         start_time = time.time()
 

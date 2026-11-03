@@ -1,20 +1,4 @@
-"""工具调用守卫：以 hook 形式实现的调用策略。
-
-对应 AGENTS.md 契约 6 —— 策略挂在 hook 上，机制留在 loop。
-
-三个守卫，管三件不同的事：
-
-  RepeatCallGuard          PreToolUse   「你刚做过一模一样的」——即时、便宜、无状态窗口
-  ConsecutiveFailureGuard  PostToolUse  「你一直在失败」——不看指纹，遇成功清零
-  ProgressGuard            PostToolUse  「你一直在得到同样的结果」——看指纹 + 看结果
-
-前两个是**动作**层面的判断，第三个是**结果**层面的判断。三次一成一败的交替
-调用骗得过失败计数，也骗不过结果指纹：A 的结果每次都一样，就是没进展。
-
-关于状态：这三个守卫是**有状态的 hook**。跨轮状态由 agent_loop 在
-每次对话轮次开始时通过 reset_turn_state() 清空 —— 否则用户第二遍问
-同样的问题时，RepeatCallGuard 会误拦、ProgressGuard 会误判。
-"""
+"""工具调用守卫：重复调用、连续失败、无进展，均以 hook 形式实现，阈值在这里定。"""
 
 import hashlib
 import json
@@ -28,27 +12,12 @@ PERMANENT_DENIAL_PREFIXES = ("Error: Permission denied",)
 
 
 def is_permanent_denial(output: str) -> bool:
-    """是否为「策略拒绝」（路径越界之类）。
-
-    这类结果的共同点：参数没有写错，**重试永远不会成功**。所以「连续失败
-    中止」和「无进展中止」这两种针对尝试次数的策略对它都不适用 ——
-    否则模型连试几次同一个越界路径，整轮对话就会被顶到阈值而终止，
-    而它缺的其实只是一个合法路径。
-    """
+    """是否为策略拒绝（路径越界等）。这类不计入失败次数。"""
     return str(output).lstrip().startswith(PERMANENT_DENIAL_PREFIXES)
 
 
 class RepeatCallGuard:
-    """PreToolUse：拦截参数完全相同的连续重复调用。
-
-    完全迁移自 agent_loop，并顺带修掉一个协议问题：
-
-        原实现是「跳过本轮工具执行 + 追加一条 user 文本消息」，
-        这会让 assistant 的 tool_use 缺少配对的 tool_result。
-
-    现在改为由 hook 返回拦截消息 —— 它本身就是该 tool_use 对应的
-    tool_result，消息协议始终合法。
-    """
+    """PreToolUse：拦截参数完全相同的连续重复调用。"""
 
     def __init__(self) -> None:
         self._last: tuple[str, str] | None = None
@@ -71,15 +40,7 @@ class RepeatCallGuard:
 
 
 class ConsecutiveFailureGuard:
-    """PostToolUse：统计连续失败的工具调用。
-
-    只负责**策略** —— 什么算失败、阈值多少、何时告警。
-    「终止循环」是 loop 的机制，由 loop 读取 should_abort 后执行。
-
-    语义说明：原实现按「一轮内全部工具失败」计数，现在按「连续失败的
-    单个工具调用」计数。也就是说，如果一轮里有 3 个工具全部失败，
-    原实现记 1 次，现在记 3 次 —— 触发更早。阈值可通过构造参数调整。
-    """
+    """PostToolUse：连续失败计数，成功一次即清零。"""
 
     def __init__(self, limit: int = 3, warn_after: int = 2) -> None:
         self.limit = limit
@@ -159,24 +120,7 @@ class _Record:
 
 
 class ProgressGuard:
-    """PostToolUse：按「工具 + 参数」指纹检测原地打转。
-
-    为什么需要它：轮次是**动作数，不是进度**。80 轮的正常重构和 80 轮的
-    原地打转在轮次维度上完全一样，所以把 MAX_TURNS 调大之前，得先有一层
-    看结果的刹车。
-
-    为什么在 PostToolUse：无进展判定必须**看结果**，PreToolUse 拿不到输出。
-    RepeatCallGuard 管的是「你刚做过同样的」，即时、便宜；这里管的是
-    「你一直没进展」，需要窗口和结果。两者互补，不合并。
-
-    **轮询豁免是自然给出的**：后台任务查询这类调用参数相同但结果在变，
-    ``unchanged`` 会一直是 1，永远不会触发。不要退回「只比参数」的旧逻辑
-    —— 那会把「等任务跑完」误判成死循环。
-
-    已知局限（fail-open，可接受）：输出含时间戳或随机数时指纹每次都不同，
-    检测会放行。不做数字/时间戳归一化 —— 那会误伤真实进展，这类漏网由
-    token 预算兜底。
-    """
+    """PostToolUse：按「工具 + 参数」指纹检测原地打转，同样结果累计到阈值即中止。"""
 
     def __init__(self, warn_after: int = 3, abort_after: int = 5) -> None:
         if abort_after <= warn_after:
@@ -228,11 +172,7 @@ class ProgressGuard:
 
     @staticmethod
     def _build_feedback(block: Any, count: int) -> str:
-        """喂回给模型的停顿提示。
-
-        必须包含模型自己算不出来的事实（次数、参数摘要），否则等于把它
-        刚看到的那条结果再复述一遍，不注入任何新信息。
-        """
+        """喂回给模型的停顿提示。"""
         params = _canonical_json(getattr(block, "input", None) or {})
         if len(params) > _PARAM_HEAD:
             params = params[:_PARAM_HEAD] + "…（已截断）"

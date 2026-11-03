@@ -1,21 +1,4 @@
-"""Provider 基类：定义统一的模型调用接口与**错误契约**。
-
-模型调用的三条约定，都落在这个文件里：
-
-1. **接口统一** —— 所有 provider 实现 `chat()` / `get_model_name()`。
-2. **错误归一** —— SDK 异常必须在 provider 层被翻译成 `ProviderError`，
-   不允许泄漏给 `agent_loop`。否则一次 403 或超时就会把异常抛穿 CLI，
-   连尚未保存的会话一起丢掉（对应 AGENTS.md 契约 4：错误是数据，不是异常）。
-3. **重试归属** —— 重试是 providers 层的职责（见 AGENTS.md 模块职责表）。
-   只有「重试可能成功」的错误才重试；401/403/404 这类永久性拒绝重试
-   只是白白让用户多等几秒。既然重试归本层，SDK 自带的重试就必须关掉
-   （`max_retries=0`），否则两层叠加，最坏一次调用会发 9 次真实请求。
-4. **超时自己定** —— 不依赖 SDK 默认的 600s。见下方常量说明。
-
-重试通知目前直接打印，没有走 hook：hooks 只认四个固定事件（见 hooks.py），
-为一次重试新增事件类型不划算 —— 横切策略归 hook，而重试是 provider 的
-实现细节。
-"""
+"""Provider 基类：统一的调用接口与错误契约。重试归本层，SDK 自带重试必须关闭。"""
 
 import json
 import os
@@ -40,25 +23,14 @@ MAX_RETRY_DELAY = 8.0
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429})
 
 # ---- 请求超时（单次 HTTP 请求）----
-#
-# SDK 的默认超时是 600s。本层最多尝试 max_retries + 1 次，于是「一次卡死」
-# 的实际代价是 600 × 3 = 30 分钟 —— 在多 Agent 场景下表现为该 worker 静默
-# 停止轮询（任务被永久占住），而外层只看得到「什么都没发生」。
-#
-# 因此显式设成 120s：足够覆盖正常的生成长度，又把最坏情况压到 6 分钟以内。
-# 连接超时单独收紧到 10s —— 「连不上」几秒内就有结论，不该跟着读超时干等。
+# SDK 默认 600s，乘以 max_retries+1 就是「一次卡死」的代价（30 分钟）。
+# 显式设成 120s，最坏压到 6 分钟；连接超时单独收紧到 10s。
 DEFAULT_REQUEST_TIMEOUT = 120.0
 DEFAULT_CONNECT_TIMEOUT = 10.0
 
 
 def resolve_request_timeout(override: float | None = None) -> float:
-    """决定单次请求的超时秒数。
-
-    优先级：显式参数 > 环境变量 `REQUEST_TIMEOUT_SECONDS` > 默认值。
-
-    非法值直接抛 ValueError，不静默回退到默认值 —— 与 config._env_int 同一
-    约定：把「我明明设了却没生效」变成一条能定位的错误，比悄悄用默认值好。
-    """
+    """决定单次请求超时；环境变量可覆盖。"""
     if override is not None:
         value = float(override)
     else:
@@ -82,15 +54,7 @@ def resolve_request_timeout(override: float | None = None) -> float:
 
 
 def build_http_timeout(request_timeout: float, timeout_cls: Callable[..., Any]) -> Any:
-    """构造 SDK 的超时对象：连接收紧、读写按 request_timeout。
-
-    超时的**形状**只在这里定义一次，两个 provider 共用，避免两边各写一份
-    （两份形状迟早有一份忘记更新）。
-
-    `timeout_cls` 由各 provider 从自己的 SDK 传入（`openai.Timeout` /
-    `anthropic.Timeout`），而不是本模块直接 import —— SDK 的 HTTP 实现包
-    （此环境里是 `httpx2`）属于它的内部细节，不是我们要声明的直接依赖。
-    """
+    """构造 SDK 超时对象：连接收紧，读写用 request_timeout。"""
     connect = min(DEFAULT_CONNECT_TIMEOUT, request_timeout)
     return timeout_cls(
         connect=connect,
@@ -101,17 +65,7 @@ def build_http_timeout(request_timeout: float, timeout_cls: Callable[..., Any]) 
 
 
 class ProviderError(Exception):
-    """规范化后的模型调用错误。
-
-    属性：
-        message      一行诊断，可直接展示给用户（不含堆栈）
-        retryable    重试是否可能成功
-        status_code  HTTP 状态码；连接失败等场景为 None
-        code         服务端业务错误码（如 AccessDenied.Unpurchased）
-        hint         针对该错误的修复建议；无建议时为 None
-        retry_after  服务端要求的等待秒数（来自 retry-after 响应头）
-        attempts     实际发起过的请求次数（含重试）
-    """
+    """规范化后的模型调用错误。"""
 
     def __init__(
         self,
@@ -140,12 +94,7 @@ def is_retryable_status(status_code: int) -> bool:
 
 
 def hint_for_status(status_code: int | None) -> str | None:
-    """按 HTTP 状态码给出**可执行**的修复建议。
-
-    OpenAI 系与 Anthropic 系兼容端点在下列状态码上的语义一致，所以共用
-    一份实现，而不是每个 provider 各写一份字符串 —— 两份字符串迟早会有
-    一份忘记更新。
-    """
+    """按状态码给出可执行的修复建议。"""
     if status_code == 401:
         return "API Key 被拒绝（401）。检查 .env 中的密钥是否有效、是否已过期。"
     if status_code == 403:
@@ -164,19 +113,7 @@ def hint_for_status(status_code: int | None) -> str | None:
 
 
 def extract_error_detail(body: Any) -> tuple[str | None, str]:
-    """从错误响应体里取出 (业务错误码, 人类可读描述)。
-
-    必须兼容两种形状，两者都真实出现过：
-
-      {"error": {"code": ..., "message": ...}}   原始响应体
-      {"code": ..., "message": ...}              SDK 已取出的 error 节点
-
-    Args:
-        body: SDK 异常上的 body 字段
-
-    Returns:
-        (错误码或 None, 描述文本；无法解析时退化为截断的原始内容)
-    """
+    """从错误响应体取出 (业务错误码, 描述)。"""
     node = body
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
         node = body["error"]
@@ -210,18 +147,7 @@ def parse_retry_after(exc: BaseException) -> float | None:
 
 
 def cached_prompt_tokens(usage: Any) -> int:
-    """从 usage 里取「命中前缀缓存的输入 token 数」；取不到返回 0。
-
-    三家叫法不同，必须兼容：
-
-        Anthropic           usage.cache_read_input_tokens
-        OpenAI 兼容         usage.prompt_tokens_details.cached_tokens
-        DeepSeek / 部分网关 usage.prompt_cache_hit_tokens
-
-    **返回 0 不等于没命中**，也可能是端点压根不上报。所以调用方只能把它
-    当作「命中了多少」的上界证据，不能反推「一定没命中」——判据见 loop 里
-    的打印说明。
-    """
+    """取命中前缀缓存的输入 token 数；取不到返回 0。"""
     for attribute in ("cache_read_input_tokens", "prompt_cache_hit_tokens", "cached_tokens"):
         value = getattr(usage, attribute, None)
         if isinstance(value, int):
@@ -248,14 +174,7 @@ class BaseProvider(ABC):
 
     @classmethod
     def register(cls, name: str):
-        """
-        装饰器：将 Provider 类注册到全局注册表。
-
-        用法：
-            @BaseProvider.register("anthropic")
-            class AnthropicProvider(BaseProvider):
-                ...
-        """
+        """类装饰器：把 provider 注册到全局表。"""
         def wrapper(provider_class):
             PROVIDER_REGISTRY[name] = provider_class
             return provider_class
@@ -270,28 +189,9 @@ class BaseProvider(ABC):
         max_tokens: int,
         on_text: Callable[[str], None] | None = None,
     ) -> Any:
-        """
-        发起一次对话请求。
-
-        Args:
-            messages: 对话历史（OpenAI 格式）
-            tools: 工具列表（OpenAI 格式）
-            system: 系统提示词
-            max_tokens: 最大生成 token 数
-            on_text: 文本分片回调。None 表示不要流式；传入时实现应边收边调，
-                但**返回值必须与不传时完全一致**（同一条消息、同一份 usage）——
-                流式是传输细节，不能改变 Loop 看到的东西。
-
-        Returns:
-            标准化的响应对象（包含 content, usage 等字段）
-
-        Raises:
-            ProviderError: 调用失败。SDK 异常不得穿出本方法。
-
-        **流式与重试的约定**：一旦通过 `on_text` 输出过内容，就不能再重试
-        （重试会把同样的文字打印第二遍）。实现必须在首片之前允许重试，
-        之后把任何失败转成 `retryable=False` 的 ProviderError。半截回复
-        不得作为 assistant 消息进入历史 —— 抛异常即可，Loop 只在成功时落库。
+        """发起一次对话请求。
+        on_text 为 None 时不流式；传入时边收边调，但返回值必须与不传时完全一致。
+        一旦通过 on_text 输出过内容就不能再重试（会把同样的字打第二遍）。
         """
         pass
 
@@ -304,25 +204,10 @@ class BaseProvider(ABC):
 
     @abstractmethod
     def _classify_error(self, exc: BaseException) -> ProviderError:
-        """把本 provider 所用 SDK 的异常翻译成 ProviderError。
-
-        子类必须覆盖所用 SDK 的全部异常分支；认不出来的一律归为**不可重试**，
-        并保留原始异常类型名 —— 把编程错误（TypeError 之类）伪装成网络故障，
-        只会让排查更难。
-        """
+        """把 SDK 异常翻译成 ProviderError。"""
 
     def _with_retry(self, operation: Callable[[], Any]) -> Any:
-        """执行模型调用；可重试错误按退避重试，其余立即转成 ProviderError。
-
-        Args:
-            operation: 无参可调用对象，内部完成一次真实请求
-
-        Returns:
-            operation 的返回值
-
-        Raises:
-            ProviderError: 重试耗尽，或遇到不可重试的错误
-        """
+        """执行调用；可重试错误按退避重试，其余立即转成 ProviderError。"""
         attempt = 0
         while True:
             attempt += 1

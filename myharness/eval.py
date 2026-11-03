@@ -1,16 +1,4 @@
-"""评测框架 (M7 - 治理)。
-
-提供：
-1. 任务定义与管理
-2. 自动化评测执行
-3. 指标收集与报告生成
-4. 基线对比
-
-设计原则：
-- 每个任务是独立的、可重现的
-- 评测结果包含完整的上下文信息
-- 支持增量评测和基线对比
-"""
+"""评测框架 (M7 - 治理)。"""
 
 import json
 import time
@@ -71,25 +59,12 @@ class EvalRunner:
     """评测执行器。"""
 
     def __init__(self, workspace: Path | None = None):
-        """
-        初始化评测器。
-
-        Args:
-            workspace: 评测工作目录
-        """
+        """初始化评测器。"""
         self.workspace = workspace or Path.cwd() / ".eval"
         self.workspace.mkdir(exist_ok=True)
 
     def run_task(self, task: EvalTask) -> EvalResult:
-        """
-        执行单个评测任务。
-
-        Args:
-            task: 评测任务
-
-        Returns:
-            评测结果
-        """
+        """执行单个评测任务。"""
         print(f"\n[EVAL] Running: {task.task_id} - {task.description}")
 
         # 准备消息
@@ -137,16 +112,7 @@ class EvalRunner:
         return result
 
     def run_suite(self, tasks: list[EvalTask], baseline_path: Path | None = None) -> EvalReport:
-        """
-        运行整个评测套件。
-
-        Args:
-            tasks: 任务列表
-            baseline_path: 基线报告路径（用于对比）
-
-        Returns:
-            评测报告
-        """
+        """运行整个评测套件。"""
         print(f"\n{'='*70}")
         print(f"Running Evaluation Suite: {len(tasks)} tasks")
         print(f"{'='*70}")
@@ -167,13 +133,7 @@ class EvalRunner:
         return report
 
     def save_report(self, report: EvalReport, output_path: Path) -> None:
-        """
-        保存评测报告。
-
-        Args:
-            report: 评测报告
-            output_path: 输出路径
-        """
+        """保存评测报告。"""
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # 保存 JSON 格式

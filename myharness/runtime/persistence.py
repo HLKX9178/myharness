@@ -1,10 +1,4 @@
-"""状态持久化与恢复。
-
-职责：
-1. 定义任务状态数据结构
-2. 保存任务执行状态到磁盘
-3. 进程重启后恢复任务状态
-"""
+"""状态持久化与恢复。"""
 
 import json
 from dataclasses import dataclass, asdict
@@ -27,13 +21,7 @@ class TaskState:
 
 
 def save_state(state_file: Path, states: dict[str, TaskState]) -> None:
-    """
-    保存任务状态到磁盘。
-
-    Args:
-        state_file: 状态文件路径
-        states: {task_id: TaskState} 映射
-    """
+    """保存任务状态到磁盘。"""
     state_file.parent.mkdir(parents=True, exist_ok=True)
     data = {
         task_id: asdict(state)
@@ -44,15 +32,7 @@ def save_state(state_file: Path, states: dict[str, TaskState]) -> None:
 
 
 def load_state(state_file: Path) -> dict[str, TaskState]:
-    """
-    从磁盘加载任务状态。
-
-    Args:
-        state_file: 状态文件路径
-
-    Returns:
-        {task_id: TaskState} 映射
-    """
+    """从磁盘加载任务状态。"""
     if not state_file.exists():
         return {}
 
@@ -73,14 +53,7 @@ def checkpoint_task(
     task_id: str,
     checkpoint: dict[str, Any],
 ) -> None:
-    """
-    保存任务断点（幂等重试用）。
-
-    Args:
-        state_file: 状态文件路径
-        task_id: 任务 ID
-        checkpoint: 断点数据（如：已处理的文件列表、进度）
-    """
+    """保存任务断点（幂等重试用）。"""
     states = load_state(state_file)
     if task_id not in states:
         print(f"[persistence] Task {task_id} not found, cannot checkpoint")
@@ -91,16 +64,7 @@ def checkpoint_task(
 
 
 def get_checkpoint(state_file: Path, task_id: str) -> dict[str, Any] | None:
-    """
-    获取任务断点。
-
-    Args:
-        state_file: 状态文件路径
-        task_id: 任务 ID
-
-    Returns:
-        断点数据或 None
-    """
+    """获取任务断点。"""
     states = load_state(state_file)
     if task_id not in states:
         return None

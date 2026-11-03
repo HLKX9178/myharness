@@ -2,7 +2,7 @@
 
 
 class Color:
-    """ANSI 颜色码。Windows 10+ 终端默认支持。"""
+    """ANSI 颜色码。"""
 
     RESET = "\033[0m"
     BOLD = "\033[1m"
@@ -14,16 +14,7 @@ class Color:
 
 
 class StreamPrinter:
-    """把模型输出边收边打到终端。
-
-    作为 `on_text` 回调传给 `agent_loop`。只在第一段文字到达时才打印
-    「BOT >>」前缀 —— 模型可能整轮只调工具、一句话不说，提前打印会留下
-    一个空标题。
-
-    一条用户消息往往对应多次模型调用（中间夹着工具执行）。`agent_loop`
-    在每次调用前后触发 `begin_message()` / `end_message()`，于是每条 assistant
-    消息各自带前缀、各自收尾，不会出现「正文接着工具日志往下写」的观感。
-    """
+    """把模型输出边收边打到终端；每条 assistant 消息由 begin_message / end_message 划界。"""
 
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
