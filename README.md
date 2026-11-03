@@ -48,7 +48,7 @@ Harness，胜过一个功能很多但无法信任的 Harness。
 - **Python 3.12+**
 - **一个模型 API**，二选一：
   - Anthropic 兼容端点（Anthropic / 智谱 GLM / Kimi / DeepSeek）
-  - OpenAI 兼容端点（阿里云百问 / OpenAI 等）
+  - OpenAI 兼容端点（阿里云百炼 / OpenAI 等）
 - 无重量级核心依赖：运行时只需要 `anthropic`、`openai`、`python-dotenv`、`croniter`
 
 ---
@@ -146,7 +146,20 @@ BOT >> 目录里只有入口文件，我新建一个 fibonacci.py。
 `BOT >>` 前缀；工具调用与结果仍由 hook 实时显示。想关掉流式（比如排查显示
 问题、或重定向到日志），加 `--no-stream`，行为回到「整轮结束后一次打印」。
 
-### 4. 找回以前的对话
+### 4. 常用命令
+
+| 命令 | 作用 |
+|---|---|
+| `python -m myharness` | 新建会话 |
+| `--resume last` / `--resume <id>` | 恢复最近一条 / 指定会话 |
+| `--list-sessions` | 列出可恢复的会话（带首条消息预览与条数） |
+| `-w, --workspace <dir>` | 换工作目录，权限边界随之移动 |
+| `--no-stream` | 关闭流式，整轮结束后一次打印 |
+| `--list-jobs` / `--run-jobs` | 查看 / 前台运行定时任务 |
+
+启动失败退出码为 2（配置错误、工作目录不存在、会话 ID 不存在），正常退出为 0 —— 脚本据此判断这次到底跑没跑。
+
+### 5. 找回以前的对话
 
 每次对话都落盘在 `.myharness/sessions/<id>.json`；定时任务的留档在
 `.myharness/scheduled/<task_id>/`。两者用同一套命令找回：
@@ -163,7 +176,7 @@ python -m myharness --resume session_20261027_183336
 
 ---
 
-### 5. 在仓库之外的目录里工作
+### 6. 在仓库之外的目录里工作
 
 默认工作目录是仓库根，它同时也是权限边界。要让 Agent 去别的目录干活，
 用 `--workspace` 把整条边界挪过去（是「搬家」，不是「开门」）：
@@ -181,6 +194,10 @@ python -m myharness --workspace "C:\Users\me\Desktop\某个项目"
 越界写入仍然会被拒绝。拒绝属于**策略结果**而不是失败：同一个路径重试永远不会
 成功，所以它既不计入「连续失败中止」，也不计入「无进展中止」，只会得到一条提示，
 让模型改路径或提示你用 `--workspace` 重开。
+
+中文路径从终端粘贴时可能被编码破坏（UTF-8 被当成 GBK，`杂项` 变成 `鏉傞」`）。
+命令行会认出这种情况、还原到真实目录并打印一行提示；还原不出来才按「目录不存在」
+报错，退出码 2。
 
 ## 配置项
 
@@ -248,7 +265,7 @@ OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 
 | 工具 | 用途 |
 |---|---|
-| `bash` | 在工作目录内执行 shell 命令（经命令安全检查） |
+| `bash` | 在工作目录内执行 shell 命令（经命令安全检查；Windows 上优先 Git Bash） |
 | `read_file` | 读取文件（可指定行范围） |
 | `write_file` | 写入/覆盖文件 |
 | `edit_file` | 精确字符串替换编辑 |
@@ -266,6 +283,21 @@ OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 | `cancel_schedule` | 取消定时任务（按名称或 ID） |
 
 此外，MCP server 发现的工具会在连接后动态并入工具池（命名前缀 `mcp__`）。
+
+### shell 与文件编码（Windows 相关）
+
+`bash` 工具在 Windows 上优先使用 **Git Bash**（`bash -c`）：`ls`、`rm`、
+`mkdir -p`、heredoc、`$VAR` 都按 POSIX 语义工作。找不到 Git Bash 时退回
+`cmd.exe`，此时**工具描述会同步换成 cmd 语法** —— 描述说 bash、实际跑 cmd，
+模型就会写出一整串在 cmd 里不存在的命令，然后靠猜重试。
+
+- 想强制用 cmd：`MYHARNESS_SHELL=cmd`（可写进 `.env`）。
+- 子进程输出先按 UTF-8 解，失败再按系统 ANSI（中文 Windows 是 cp936）。
+  否则 cmd 的中文错误信息会变成 `ϵͳ�Ҳ���...`，模型读不懂只能换写法重试。
+- 运行 harness 的解释器目录会排进 `PATH`，`python` / `pip` 指向同一个环境，
+  不会把包装到系统 Python 而项目 `.venv` 里依旧缺包。
+- `write_file` 自动创建父目录；`.ps1/.psm1/.psd1` 写成 **UTF-8 带 BOM** ——
+  PowerShell 5.1 会把无 BOM 脚本按 ANSI 读，中文路径会变成 `鏉傞」`。
 
 ---
 
@@ -327,6 +359,9 @@ Provider 层负责三件事：**接口统一、错误归一、重试归属**。
 - **流式输出的重试边界**：首片文字到达之前，失败照常重试；一旦已经打到屏幕上，
   就不再重试（否则同样的文字会打两遍），而是报「流式输出中断」并放弃本轮 ——
   不完整的回复不会进历史。
+- **工具参数写坏不算「模型调用失败」**：模型给出的 `arguments` 不是合法 JSON，
+  或被 `max_tokens` 截断时，不会重发整包请求，而是变成一条 `Error: ...` 的
+  `tool_result` 交还给模型自己重写；连续 3 次仍坏才由守卫中止本轮。
 
 诊断输出会带上状态码、服务端业务错误码、已尝试次数与可执行的修复建议。
 例如账号未开通模型权限时（单次尝试，不重试）：
@@ -424,7 +459,8 @@ myharness/                    仓库根：只放工具链、文档与项目元�
 ├── requirements.txt          依赖
 ├── run.bat                   Windows 一键启动
 ├── run_eval.py               评测入口
-├── conftest.py               测试夹具
+├── run_prefix_audit.py       离线核对前缀缓存是否稳定（不花 API 调用）
+├── conftest.py / pytest.ini  测试夹具与配置
 ├── .vscode/                  VS Code 调试与编辑器配置
 │
 ├── myharness/                源码包
@@ -478,6 +514,12 @@ myharness/                    仓库根：只放工具链、文档与项目元�
 ## 参与开发
 
 **开始任何改动前，请先阅读 [`AGENTS.md`](AGENTS.md)。**
+
+提交前至少跑一遍：
+
+```bash
+pytest tests/
+```
 
 其中定义了：
 
