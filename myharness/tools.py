@@ -1,19 +1,11 @@
-"""工具集。
-
-每个工具由两部分组成，**必须成对出现**，少一个都不行（见 AGENTS.md 契约 3）：
-
-  1. 实现 —— 真正执行的函数
-  2. 定义 —— 放进 TOOLS，给模型看的 JSON Schema
-
-职责边界：**工具只做业务**（读文件、跑命令），不做权限判定、不写审计日志。
-那些属于 hook 层（见 AGENTS.md 契约 6）。
-
-契约（见 AGENTS.md 契约 1）：所有工具函数只返回字符串，
-出错返回 "Error: ..."，绝不抛异常。
-"""
+"""工具集：定义、实现与工具池组装。"""
 
 import glob
+import locale
+import os
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -24,34 +16,15 @@ from myharness.mcp.registry import get_registry
 from myharness.mcp.mock_servers import MOCK_SERVERS
 
 
-# ============================================================
-# 实现
-# ============================================================
+# ---- 实现 ----
 
 def _get_workdir(workspace: Path | None = None) -> Path:
-    """获取工作目录。
-
-    Args:
-        workspace: 显式传入的工作目录；None 时回退到全局 config.WORKDIR
-
-    优先使用显式传入的 workspace（多 Agent 隔离场景），
-    未传入时回退到 config.get_workdir()（向后兼容）。
-    """
+    """显式传入的 workspace 优先，否则回退全局 WORKDIR。"""
     return workspace if workspace is not None else config.get_workdir()
 
 
 def safe_path(p: str, workspace: Path | None = None) -> Path:
-    """把相对路径 p 转成绝对路径，并确保它落在工作目录内。
-
-    这是**兜底防线**，不是权限层。权限判定由 security.permission_hook
-    在 dispatch 路径上完成；这里只保证即使 hook 被绕过，工具也无法越界。
-
-    越界时抛出 ValueError，由调用它的工具函数捕获并转成错误字符串。
-
-    Args:
-        p: 相对路径
-        workspace: 工作目录；None 时使用全局 WORKDIR
-    """
+    """相对路径转绝对路径，越界抛 ValueError。"""
     workdir = _get_workdir(workspace)
     path = (workdir / p).resolve()
     if not path.is_relative_to(workdir):
@@ -59,26 +32,133 @@ def safe_path(p: str, workspace: Path | None = None) -> Path:
     return path
 
 
-def run_bash(command: str, workspace: Path | None = None) -> str:
-    """
-    执行一条 shell 命令（支持流式输出）。
+# ---- shell 适配：工具叫 bash，就得真的跑 bash ----
 
-    对于长时运行的命令，会实时显示输出进度。
-    """
+def _posix_path(path: str) -> str:
+    """Windows 路径 → Git Bash 的 ``/c/...`` 形式；其它平台原样返回。"""
+    p = path.replace("\\", "/")
+    if len(p) > 1 and p[1] == ":":
+        return f"/{p[0].lower()}{p[2:]}"
+    return p
+
+
+def _find_bash() -> str | None:
+    """找一个真正的 bash；找不到返回 None（Windows 退化为 cmd.exe）。"""
+    if os.name != "nt":
+        return shutil.which("bash") or ("/bin/sh" if os.path.exists("/bin/sh") else None)
+
+    if os.getenv("MYHARNESS_SHELL", "").strip().lower() == "cmd":
+        return None
+
+    local = os.getenv("LOCALAPPDATA")
+    candidates = [
+        Path(os.getenv("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+        Path(os.getenv("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "bin" / "bash.exe",
+    ]
+    if local:
+        candidates.append(Path(local) / "Programs" / "Git" / "bin" / "bash.exe")
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    return None
+
+
+_GIT_BASH = _find_bash()
+
+
+def _shell_description() -> str:
+    """工具描述随实际 shell 变化，避免模型按 bash 语法写却由 cmd 执行。"""
+    if _GIT_BASH:
+        return (
+            "Execute a shell command in the working directory. The shell is bash "
+            "(Git Bash), so POSIX syntax works: pipes, &&, ;, heredocs, $VAR. "
+            "Paths may be relative or Windows-style (quote them if they contain "
+            "backslashes or spaces). Do not use cmd.exe built-ins like dir/copy/del."
+        )
+    if os.name == "nt":
+        return (
+            "Execute a command in the working directory with cmd.exe. Use cmd syntax: "
+            "dir, copy, del, && to chain, %VAR% for variables. No heredocs, no ';' "
+            "command separator, no /dev/null (use nul). For anything complex, write "
+            "a .py or .ps1 file and run it."
+        )
+    return "Execute a shell command in the working directory."
+
+
+def _shell_env(bash: str) -> dict[str, str]:
+    """给 bash 一份可用的 PATH（/c/... 形式）。"""
+    env = os.environ.copy()
+
+    bash_path = Path(bash)
+    git_root = bash_path.parent.parent
+    if git_root.name.lower() == "usr":  # <git>/usr/bin/bash.exe
+        git_root = git_root.parent
+
+    binary_dirs = [
+        git_root / "usr" / "bin",
+        git_root / "mingw64" / "bin",
+        Path(sys.executable).parent,
+    ]
+    parts = [_posix_path(str(d)) for d in binary_dirs]
+    parts += [_posix_path(p) for p in env.get("PATH", "").split(os.pathsep) if p]
+    env["PATH"] = ":".join(parts)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+def _decode_candidates() -> tuple[str, ...]:
+    """猜一组输出编码：UTF-8 优先，其次系统 ANSI（中文 Windows 是 cp936）。"""
+    names = ["utf-8", locale.getpreferredencoding(False)]
+    if os.name == "nt":
+        names.append("mbcs")
+    ordered: list[str] = []
+    for name in names:
+        if name and name.lower() not in {n.lower() for n in ordered}:
+            ordered.append(name)
+    return tuple(ordered)
+
+
+_DECODE_CANDIDATES = _decode_candidates()
+
+
+def _decode_output(raw: bytes) -> str:
+    """按 UTF-8 → 系统 ANSI → mbcs 依次尝试解码。"""
+    for encoding in _DECODE_CANDIDATES:
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def run_bash(command: str, workspace: Path | None = None) -> str:
+    """执行一条 shell 命令，返回合并后的输出。"""
     try:
         workdir = _get_workdir(workspace)
 
+        if _GIT_BASH:
+            argv: list[str] | str = [_GIT_BASH, "-c", command]
+            env = _shell_env(_GIT_BASH)
+            use_shell = False
+        else:
+            argv = command
+            env = None
+            use_shell = True
+
         # 使用 Popen 进行流式输出
         process = subprocess.Popen(
-            command,
-            shell=True,
+            argv,
+            shell=use_shell,
             cwd=workdir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,  # 行缓冲
+            env=env,
+            bufsize=0,  # 二进制读，编码交给 _decode_output 判断
         )
 
         output_lines = []
@@ -93,8 +173,8 @@ def run_bash(command: str, workspace: Path | None = None) -> str:
         def read_output():
             """在单独线程中读取输出，避免阻塞"""
             try:
-                for line in process.stdout:
-                    output_queue.put(("line", line.rstrip()))
+                for raw_line in iter(process.stdout.readline, b""):
+                    output_queue.put(("line", _decode_output(raw_line).rstrip()))
             except Exception as e:
                 output_queue.put(("error", str(e)))
             finally:
@@ -163,10 +243,21 @@ def run_bash(command: str, workspace: Path | None = None) -> str:
         return f"Error: {e}"
 
 
+# PowerShell 5.1（Windows 自带版本）按 ANSI 读取无 BOM 的脚本：文件里的中文
+# 会变成乱码，例如「杂项」被读成「鏉傞」」（UTF-8 字节按 GBK 解释）。
+# 这几个后缀强制写 BOM，PS 5.1 与 PS 7 都能正确识别，代价是文件头多 3 字节。
+_BOM_SUFFIXES = {".ps1", ".psm1", ".psd1"}
+
+
+def _write_encoding(path: Path) -> str:
+    """按后缀决定写入编码。只有 PowerShell 脚本需要 BOM。"""
+    return "utf-8-sig" if path.suffix.lower() in _BOM_SUFFIXES else "utf-8"
+
+
 def read_file(path: str, workspace: Path | None = None) -> str:
-    """读取一个文件。"""
+    """读取文件内容。"""
     try:
-        return safe_path(path, workspace).read_text(encoding="utf-8")
+        return safe_path(path, workspace).read_text(encoding="utf-8-sig")
     except Exception as exc:
         return f"Error: {type(exc).__name__}: {exc}"
 
@@ -175,11 +266,11 @@ def edit_file(path: str, old_text: str, new_text: str, workspace: Path | None = 
     """把文件中的 old_text 替换为 new_text。"""
     try:
         file_path = safe_path(path, workspace)
-        content = file_path.read_text(encoding="utf-8")
+        content = file_path.read_text(encoding="utf-8-sig")
         if old_text not in content:
             return f"Error: old_text not found in {path}"
         new_content = content.replace(old_text, new_text)
-        file_path.write_text(new_content, encoding="utf-8")
+        file_path.write_text(new_content, encoding=_write_encoding(file_path))
         return (
             f"Edited {path}: replaced {len(old_text)} bytes "
             f"with {len(new_text)} bytes"
@@ -189,10 +280,11 @@ def edit_file(path: str, old_text: str, new_text: str, workspace: Path | None = 
 
 
 def write_file(path: str, content: str, workspace: Path | None = None) -> str:
-    """把 content 写入文件。"""
+    """写入文件；父目录不存在时自动创建。"""
     try:
         file_path = safe_path(path, workspace)
-        file_path.write_text(content, encoding="utf-8")
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding=_write_encoding(file_path))
         return f"Wrote {len(content)} bytes to {path}"
     except Exception as exc:
         return f"Error: {type(exc).__name__}: {exc}"
@@ -234,9 +326,7 @@ def connect_mcp(name: str, workspace: Path | None = None) -> str:
         return f"Error: {type(exc).__name__}: {exc}"
 
 
-# ============================================================
-# Teams 工具集（多 Agent 协作）
-# ============================================================
+# ---- Teams 工具集（多 Agent 协作） ----
 
 # 全局 Team Manager 实例
 _active_team = None
@@ -249,16 +339,7 @@ def _preview(value: Any, limit: int = 100) -> str:
 
 
 def spawn_team(num_agents: int, workspace: Path | None = None) -> str:
-    """
-    启动多个 AI Agent 组成团队并行工作。
-
-    Args:
-        num_agents: Agent 数量（1-10）
-        workspace: 工作区路径
-
-    Returns:
-        状态信息字符串
-    """
+    """创建团队并启动 num_agents 个 worker。"""
     global _active_team
 
     try:
@@ -287,12 +368,7 @@ def spawn_team(num_agents: int, workspace: Path | None = None) -> str:
 
 
 def stop_team() -> str:
-    """
-    停止当前活跃的 Agent 团队。
-
-    Returns:
-        状态信息字符串
-    """
+    """停止当前团队。"""
     global _active_team
 
     try:
@@ -309,16 +385,7 @@ def stop_team() -> str:
 
 
 def create_task(title: str, description: str) -> str:
-    """
-    创建任务并分配给团队中的某个 Agent。
-
-    Args:
-        title: 任务标题
-        description: 任务详细描述
-
-    Returns:
-        任务 ID 或错误信息
-    """
+    """创建任务并分派给空闲 worker。"""
     try:
         if _active_team is None:
             return "Error: No active team. Use spawn_team() first."
@@ -332,12 +399,7 @@ def create_task(title: str, description: str) -> str:
 
 
 def list_tasks() -> str:
-    """
-    列出团队中的所有任务及其状态。
-
-    Returns:
-        任务列表（文本格式）
-    """
+    """列出当前团队的任务与状态。"""
     try:
         if _active_team is None:
             return "Error: No active team"
@@ -380,15 +442,7 @@ def list_tasks() -> str:
 
 
 def get_task_result(task_id: str) -> str:
-    """
-    获取指定任务的结果。
-
-    Args:
-        task_id: 任务 ID
-
-    Returns:
-        任务结果或错误信息
-    """
+    """取任务结果；未完成时返回当前状态。"""
     try:
         if _active_team is None:
             return "Error: No active team"
@@ -416,16 +470,7 @@ def get_task_result(task_id: str) -> str:
 
 
 def send_team_message(to_agent: str, content: str) -> str:
-    """
-    向团队中的某个 Agent 发送消息。
-
-    Args:
-        to_agent: 目标 Agent ID
-        content: 消息内容
-
-    Returns:
-        状态信息
-    """
+    """给指定 worker 发消息。"""
     try:
         if _active_team is None:
             return "Error: No active team"
@@ -443,14 +488,8 @@ def send_team_message(to_agent: str, content: str) -> str:
         return f"Error: Failed to send message: {type(exc).__name__}: {exc}"
 
 
-# ============================================================
-# 定时任务
-# ============================================================
-#
-# 调度任务的内容是「提示词」而不是函数指针：到期时在独立进程里跑一轮完整的
-# agent。任务只在 `python -m myharness --run-jobs` 常驻的进程里执行 —— 交互式
-# 会话不启动调度线程，因为 agent_loop 依赖若干进程级状态，前台跑一轮的同时后台
-# 再跑一轮会互相污染（见 runtime/runner.py）。
+# 定时任务到期时在独立进程里跑一轮完整 agent；任务内容是提示词，不是函数指针。
+# 只有 `python -m myharness --run-jobs` 常驻时才会执行。
 
 def schedule_task(
     name: str,
@@ -458,18 +497,7 @@ def schedule_task(
     prompt: str,
     workspace: Path | None = None,
 ) -> str:
-    """
-    登记一条定时任务。
-
-    Args:
-        name: 任务名称（同名视为更新，不会重复登记）
-        cron_expr: Cron 表达式（标准 5 字段）
-        prompt: 到期时交给 agent 的提示词
-        workspace: 工作目录，默认当前会话的工作目录
-
-    Returns:
-        登记结果（含 task_id 与下次触发时间）
-    """
+    """登记定时任务；同名视为更新。"""
     try:
         from myharness.runtime import scheduler as runtime_scheduler
 
@@ -492,12 +520,7 @@ def schedule_task(
 
 
 def list_schedules() -> str:
-    """
-    列出已登记的定时任务及其最近一次运行结果。
-
-    Returns:
-        任务列表（文本格式）
-    """
+    """列出定时任务及最近一次运行结果。"""
     try:
         from myharness.runtime import scheduler as runtime_scheduler
 
@@ -527,15 +550,7 @@ def list_schedules() -> str:
 
 
 def cancel_schedule(ref: str) -> str:
-    """
-    取消一条定时任务。
-
-    Args:
-        ref: 任务 ID 或任务名称
-
-    Returns:
-        状态信息
-    """
+    """按 task_id 或名称取消定时任务。"""
     try:
         from myharness.runtime import scheduler as runtime_scheduler
 
@@ -547,14 +562,12 @@ def cancel_schedule(ref: str) -> str:
         return f"Error: Failed to cancel schedule: {type(exc).__name__}: {exc}"
 
 
-# ============================================================
-# 定义（给模型看的说明书）
-# ============================================================
+# ---- 定义（给模型看的说明书） ----
 
 TOOLS = [
     {
         "name": "bash",
-        "description": "Execute a bash command in the working directory.",
+        "description": _shell_description(),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -777,21 +790,10 @@ TOOL_HANDLERS = {
 }
 
 
-# ============================================================
-# 工具池组装（对应教程 s14 的 assemble_tool_pool）
-# ============================================================
+# ---- 工具池组装（对应教程 s14 的 assemble_tool_pool） ----
 
 def assemble_tool_pool(workspace: Path | None = None) -> tuple[list[dict], dict[str, Callable]]:
-    """组装本轮要交给模型的工具池。
-
-    返回 (tools, handlers)，两者来自**同一次快照** —— 这保证模型看到的
-    工具一定都有对应实现。
-
-    内置工具 + 技能工具（load_skill）+ 记忆工具（remember）+ MCP 工具。
-
-    Args:
-        workspace: 工作目录（传递给工具函数）；None 时使用全局 WORKDIR
-    """
+    """组装本轮工具池，返回 (tools, handlers) 同一次快照。"""
     # 1. 内置工具
     builtin_tools = list(TOOLS)
     builtin_handlers = dict(TOOL_HANDLERS)

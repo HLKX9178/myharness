@@ -1,11 +1,4 @@
-"""工具调度：**唯一的工具执行入口**。
-
-所有工具调用都必须经过 execute_tool()，不得绕过它直接调用 handler。
-这是 PreToolUse / PostToolUse 无法被规避的结构性保证
-（见 AGENTS.md 契约 6）。
-
-对应教程 s14 的 execute_tool(block, handlers)。
-"""
+"""工具调度：唯一的工具执行入口。"""
 
 from pathlib import Path
 from typing import Any, Callable
@@ -18,18 +11,17 @@ def execute_tool(
     handlers: dict[str, Callable],
     workspace: Path | None = None,
 ) -> str:
-    """执行单个 tool_use block，永远返回字符串。
+    """执行单个 tool_use block，永远返回字符串。"""
+    # 参数没解析出来的调用：provider 已经判定它不可执行（坏 JSON / 被 max_tokens
+    # 截断），这里没有可判权限的动作，也绝不能让 `handler(**{})` 撞出一个
+    # TypeError 冒充执行结果。但结果仍要流经 PostToolUse —— 守卫必须看得见
+    # 「模型连续交出坏参数」，否则它会一路重试到 MAX_TURNS（200 轮）才停。
+    parse_error = getattr(block, "parse_error", None)
+    if parse_error:
+        output = f"Error: {parse_error}"
+        trigger_all_hooks("PostToolUse", block, output, workspace=workspace)
+        return output
 
-    流程：PreToolUse -> handler -> PostToolUse
-
-    不变量：handlers 必须与当前传给模型的工具定义来自**同一次**
-    assemble_tool_pool() 快照，否则模型可能调用到没有实现的工具。
-
-    Args:
-        block: tool_use block
-        handlers: 工具处理函数字典
-        workspace: 工作目录（传递给 hook，用于 per-agent 策略）；None 时使用全局 WORKDIR
-    """
     blocked = trigger_hooks("PreToolUse", block, workspace=workspace)
     if blocked is not None:
         return str(blocked)

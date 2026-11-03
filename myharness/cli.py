@@ -8,13 +8,7 @@ from pathlib import Path
 
 # 修复 Windows 终端编码问题
 def _force_utf8(stream) -> None:
-    """尽力把标准流切成 UTF-8。
-
-    不是所有「标准流」都是 TextIOWrapper：pytest 会把 stdin 换成
-    DontReadFromInput，pythonw / 管道 / 重定向也可能是别的对象，它们没有
-    reconfigure。早先无条件调用让 `import myharness.cli` 在测试里直接崩，
-    而导入一个 CLI 模块不该依赖终端的类型。
-    """
+    """尽力把标准流切成 UTF-8；不是 TextIOWrapper 就跳过。"""
     reconfigure = getattr(stream, "reconfigure", None)
     if reconfigure is None:
         return
@@ -31,7 +25,13 @@ if sys.platform == "win32":
     # 设置环境变量让子进程也使用 UTF-8
     os.environ['PYTHONIOENCODING'] = 'utf-8'
 
-from myharness.config import SCHEDULE_DIR, SESSION_DIR, WORKDIR, provider
+from myharness.config import (
+    SCHEDULE_DIR,
+    SESSION_DIR,
+    WORKDIR,
+    provider,
+    repair_mojibake_path,
+)
 from myharness.hooks import Block, submit_user_prompt
 from myharness.loop import agent_loop
 from myharness.session import Session
@@ -39,12 +39,7 @@ from myharness.ui import Color, StreamPrinter
 
 
 def _print_final_reply(history: list) -> None:
-    """打印模型本轮的文本回复。
-
-    不能假设 history[-1] 一定是 assistant 回复：本轮可能因为 provider 调用
-    失败而提前结束（见 loop.agent_loop），此时最后一条消息是用户输入。
-    对字符串 content 直接迭代会逐个字符打印，所以这里必须先判断角色。
-    """
+    """打印模型本轮的文本回复。"""
     last = history[-1] if history else {}
     content = last.get("content") if isinstance(last, dict) else None
 
@@ -92,11 +87,7 @@ def _format_time(stamp: str) -> str:
 
 
 def _load_session(session_id: str) -> Session:
-    """按会话 ID 加载；`last` 表示最近更新的一条。
-
-    交互会话与定时任务的留档都能打开。恢复现场时记不住
-    `session_20261027_171926` 这种 ID 很正常，所以留了 `last` 这个别名。
-    """
+    """按会话 ID 加载；last 表示最近一条有内容的会话。"""
     if session_id == "last":
         entries = _collect_sessions()
         if not entries:
@@ -168,11 +159,7 @@ def _print_schedules() -> None:
 
 
 def _run_scheduler_forever() -> None:
-    """前台运行调度器（`--run-jobs`），Ctrl-C 结束。
-
-    交互式会话里不启动调度线程：foreground 与 background 各跑一轮 agent 会
-    互相污染 hook / guards 的进程级状态。调度只在**这个**进程里执行。
-    """
+    """前台运行调度器，Ctrl-C 结束。"""
     from myharness.runtime import scheduler as runtime_scheduler
     from myharness.runtime.background import get_manager
 
@@ -205,7 +192,9 @@ def _run_scheduler_forever() -> None:
     print(f"{Color.GRAY}已停止{Color.RESET}")
 
 
-def main() -> None:
+def main() -> int:
+    """命令行入口，返回进程退出码。"""
+
     # 解析命令行参数
     parser = argparse.ArgumentParser(description="myharness - Agent Harness")
     parser.add_argument(
@@ -248,27 +237,40 @@ def main() -> None:
     # 列出会话
     if args.list_sessions:
         _print_sessions()
-        return
+        return 0
 
     if args.list_jobs:
         _print_schedules()
-        return
+        return 0
 
     if args.run_jobs:
         _run_scheduler_forever()
-        return
+        return 0
 
     # --workspace：把整个 Agent 换到另一个目录去工作（权限边界随之移动）。
     # 非法值直接报错，不静默回退 —— 与 config._env_dir 同一约定：
     # 「我明明指定了却没生效」比直接报错难查得多。
     workspace: Path | None = None
     if args.workspace:
-        candidate = Path(args.workspace).expanduser().resolve()
+        raw = args.workspace
+        candidate = Path(raw).expanduser().resolve()
         if not candidate.is_dir():
+            repaired = repair_mojibake_path(raw)
+            if repaired is None:
+                print(
+                    f"{Color.RED}错误：工作目录不存在或不是目录：{candidate}{Color.RESET}"
+                )
+                print(
+                    f"{Color.GRAY}提示：路径含中文时，从终端粘贴可能被编码破坏"
+                    f"（UTF-8 被当成 GBK）。可先 cd 到目标目录，再用 -w .{Color.RESET}"
+                )
+                return 2
+            # 还原成功必须说清楚：用户下次还会照抄那条「看起来对、实际错」的路径
             print(
-                f"{Color.RED}错误：工作目录不存在或不是目录：{candidate}{Color.RESET}"
+                f"{Color.YELLOW}注意：路径疑似被编码破坏：{raw} → {repaired}"
+                f"，已按后者继续{Color.RESET}"
             )
-            return
+            candidate = repaired
         workspace = candidate
 
     print(f"{Color.GRAY}{'=' * 60}{Color.RESET}", flush=True)
@@ -284,7 +286,7 @@ def main() -> None:
             print(f"已加载 {len(session.messages)} 条消息", flush=True)
         except FileNotFoundError:
             print(f"{Color.RED}错误：会话 {args.resume} 不存在{Color.RESET}")
-            return
+            return 2
     else:
         session = Session(SESSION_DIR)
         print(f"session_id={session.session_id} (新建)", flush=True)
@@ -337,4 +339,5 @@ def main() -> None:
         print(f"\n{Color.GRAY}会话已保存: {session.session_id}{Color.RESET}")
     else:
         print(f"\n{Color.GRAY}未产生对话，未创建会话{Color.RESET}")
+    return 0
 

@@ -188,6 +188,35 @@ def test_missing_input_does_not_crash_dispatch():
     assert out.startswith("Error:")
 
 
+def test_parse_error_skips_handler_and_permission_but_notifies_posttooluse():
+    """参数都没解析出来的调用：不判权限、不执行，但结果仍要流经 PostToolUse。
+
+    它同样是一次「失败的调用」—— 守卫靠这条结果计数，否则模型可以一路交出
+    坏参数，直到 MAX_TURNS（200 轮）才被轮次上限拦下，中间白烧几百万 token。
+    也不能让 `handler(**{})` 撞出 TypeError 来冒充执行结果。
+    """
+    events: list = []
+    executed: list = []
+    hooks.register_hook("PreToolUse", lambda b: events.append("pre"))
+    hooks.register_hook("PostToolUse", lambda b, o: events.append(o))
+
+    block = SimpleNamespace(
+        id="call_1",
+        name="write_file",
+        input={},
+        parse_error="工具调用参数不是合法 JSON（write_file）：本地未执行。",
+    )
+    out = dispatch.execute_tool(
+        block,
+        {"write_file": lambda **kw: executed.append(kw) or "written"},
+    )
+
+    assert out.startswith("Error:")
+    assert "不是合法 JSON" in out
+    assert executed == [], "坏参数的调用绝不能被执行"
+    assert events == [out], "只发 PostToolUse，不判权限"
+
+
 # ============================================================
 # 架构约束（回归测试）
 # ============================================================

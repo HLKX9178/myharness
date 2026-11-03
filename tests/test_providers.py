@@ -213,7 +213,7 @@ def test_empty_tools_are_sent_as_none():
 
 
 # ============================================================
-# 工具调用参数：截断与坏 JSON 必须归一成 ProviderError
+# 工具调用参数：坏 JSON 是「可修正的错误」，不是「整轮失败」
 # ============================================================
 
 def _tool_completion(name: str, arguments: str, *, finish_reason="tool_calls"):
@@ -255,58 +255,55 @@ def test_empty_tool_arguments_become_empty_dict():
     assert response.content[0].input == {}
 
 
-def test_truncated_tool_arguments_raise_provider_error():
-    """MAX_TOKENS 截断：JSONDecodeError 不得穿出 provider 层，且不该重试。
+def test_truncated_tool_arguments_are_reported_not_raised():
+    """MAX_TOKENS 截断：返回一条带说明的空调用，既不重试也不抛异常。
 
-    截断是确定性的 —— 同样的 max_tokens 重发只会得到同样的半截 JSON。
+    同一份 max_tokens 重发只会得到同样的半截 JSON。交给模型看见错误后
+    自己改成「拆成多次写入」，比整轮报废有用得多。
     """
     client = FakeClient([
         _tool_completion("write_file", '{"path": "a.py", "content": "def f(', finish_reason="length")
     ])
-    provider = _provider(client)
-
-    with pytest.raises(ProviderError) as excinfo:
-        _chat(provider)
-
-    error = excinfo.value
-    assert client.calls == 1, "截断不该重试"
-    assert error.retryable is False
-    assert error.code == "invalid_tool_arguments"
-    assert "截断" in error.message
-    assert "MAX_TOKENS" in error.hint
-
-
-def test_malformed_arguments_are_retried_then_succeed():
-    """没有截断标记的坏 JSON 通常是随机翻车，重试可能成功。"""
-    client = FakeClient([
-        _tool_completion("write_file", '{"path": "a.py"'),
-        _tool_completion("write_file", '{"path": "a.py"}'),
-    ])
     response = _chat(_provider(client))
 
-    assert client.calls == 2
-    assert response.content[0].input == {"path": "a.py"}
+    block = response.content[0]
+    assert client.calls == 1, "截断不该重试"
+    assert block.input == {}
+    assert "不完整" in block.parse_error
+    assert "拆成多次" in block.parse_error
 
 
-def test_malformed_arguments_exhaust_retries_with_attempt_count():
-    """一直坏下去就带着尝试次数报错，而不是无限重试。"""
+def test_malformed_arguments_are_not_retried():
+    """坏 JSON 不再整包重发：重发解决不了模型自己的笔误，还平白多花一次请求。"""
+    client = FakeClient([_tool_completion("write_file", '{"path": "a.py"')])
+    response = _chat(_provider(client))
+
+    assert client.calls == 1
+    block = response.content[0]
+    assert block.input == {}
+    assert "不是合法 JSON" in block.parse_error
+    assert "重新发起" in block.parse_error
+
+
+def test_malformed_arguments_do_not_consume_retry_budget():
+    """坏 JSON 不占 MAX_RETRIES 的额度：重试预算留给网络抖动。"""
     bad = _tool_completion("write_file", "{oops")
     client = FakeClient([bad, bad, bad])
 
-    with pytest.raises(ProviderError) as excinfo:
-        _chat(_provider(client, max_retries=2))
+    response = _chat(_provider(client, max_retries=2))
 
-    assert client.calls == 3
-    assert excinfo.value.attempts == 3
-    assert excinfo.value.retryable is True
+    assert client.calls == 1
+    assert response.content[0].parse_error is not None
 
 
-def test_non_object_arguments_are_rejected():
+def test_non_object_arguments_are_reported_not_raised():
     """合法 JSON 但不是对象（例如字符串）同样不能进 dispatch。"""
     client = FakeClient([_tool_completion("write_file", '"just a string"')])
+    response = _chat(_provider(client))
 
-    with pytest.raises(ProviderError, match="不是 JSON 对象"):
-        _chat(_provider(client))
+    block = response.content[0]
+    assert block.input == {}
+    assert "不是 JSON 对象" in block.parse_error
 
 
 # ============================================================
@@ -406,17 +403,17 @@ def test_streaming_detects_truncated_tool_arguments():
         _chunk(finish_reason="length"),
     ]])
 
-    with pytest.raises(ProviderError, match="截断") as excinfo:
-        _provider(client).chat(
-            messages=[{"role": "user", "content": "写大文件"}],
-            tools=[],
-            system="s",
-            max_tokens=16,
-            on_text=lambda _: None,
-        )
+    response = _provider(client).chat(
+        messages=[{"role": "user", "content": "写大文件"}],
+        tools=[],
+        system="s",
+        max_tokens=16,
+        on_text=lambda _: None,
+    )
 
     assert client.calls == 1, "截断不重试"
-    assert excinfo.value.retryable is False
+    assert response.content[0].input == {}
+    assert "不完整" in response.content[0].parse_error
 
 
 def test_stream_failure_after_output_is_not_retried():
@@ -750,28 +747,38 @@ def test_agent_loop_survives_provider_error(monkeypatch, capsys):
     assert "账号无权调用该模型" in out
 
 
-def test_agent_loop_survives_truncated_tool_arguments(monkeypatch, capsys):
-    """报告里的原场景：MAX_TOKENS 截断 → ProviderError → 本轮优雅结束。
+def test_agent_loop_turns_bad_arguments_into_tool_result(monkeypatch, capsys, tmp_path):
+    """坏 JSON 的调用变成一条 tool_result，模型自己改，本轮继续往下走。
 
-    修复前 JSONDecodeError 会穿出 provider，再穿出 agent_loop，CLI 带着
-    traceback 崩掉，尚未保存的会话一起丢失。
+    修复前的行为是「重试两次 → ProviderError → 整轮结束」：用户看到的是
+    「连续两次后对话中断」，而会话里什么也没有 —— 因为失败的 assistant
+    消息从未被写进历史。
     """
     client = FakeClient([
         _tool_completion(
             "write_file",
-            '{"path": "a.py", "content": "def f(\\n    return 1\\n',
+            '{"path": "big.py", "content": "def f(\\n    return 1\\n',
             finish_reason="length",
-        )
+        ),
+        _completion("已改成多次写入"),
     ])
     monkeypatch.setattr(loop, "provider", _provider(client, max_retries=0))
 
     messages = [{"role": "user", "content": "写一个大文件"}]
-    loop.agent_loop(messages)  # 不抛异常
+    outcome = loop.agent_loop(messages, workspace=tmp_path)
 
-    assert len(messages) == 1, "失败的轮次不得留下半截 assistant 消息"
-    out = capsys.readouterr().out
-    assert "截断" in out
-    assert "MAX_TOKENS" in out
+    assert outcome.reason == "completed"
+    assert client.calls == 2, "模型拿到错误后再发一次请求即可，不需要整包重试"
+
+    tool_use = messages[1]["content"][0]
+    result = messages[2]["content"][0]
+    assert tool_use["type"] == "tool_use"
+    assert result["tool_use_id"] == tool_use["id"], "tool_use 与 tool_result 必须配对"
+    assert result["content"].startswith("Error:")
+    assert "不完整" in result["content"]
+
+    # 参数都没解析出来，这条调用绝不能真的写文件
+    assert not (tmp_path / "big.py").exists()
 
 
 def test_agent_loop_reports_retry_count(monkeypatch, capsys):

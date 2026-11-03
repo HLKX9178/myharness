@@ -39,15 +39,7 @@ class OpenAIProvider(BaseProvider):
         base_url: str | None = None,
         timeout: float | None = None,
     ):
-        """
-        初始化 OpenAI Provider。
-
-        Args:
-            model: 模型名称（如 gpt-4o-mini、qwen-plus）
-            api_key: API 密钥（默认从环境变量 OPENAI_API_KEY 读取）
-            base_url: API 端点（默认 OpenAI，可改为千问等兼容端点）
-            timeout: 单次请求超时秒数；None 时读 REQUEST_TIMEOUT_SECONDS
-        """
+        """max_retries=0：重试归本层，避免与 SDK 叠加。"""
         self.model = model
         self.request_timeout = resolve_request_timeout(timeout)
         # 端点不支持 stream_options 时只提醒一次：否则每轮都刷一遍
@@ -70,22 +62,7 @@ class OpenAIProvider(BaseProvider):
         max_tokens: int,
         on_text: Callable[[str], None] | None = None,
     ) -> Any:
-        """
-        调用 OpenAI Chat Completions API，并适配成 Anthropic 格式。
-
-        Args:
-            messages: 对话历史（Anthropic 格式）
-            tools: 工具列表（Anthropic 格式，本方法内转成 OpenAI 格式）
-            system: 系统提示词
-            max_tokens: 最大生成 token 数
-            on_text: 文本分片回调；None 表示不流式（返回值完全相同）
-
-        Returns:
-            带有 .content 属性的响应对象（适配成 Anthropic 格式）
-
-        Raises:
-            ProviderError: 调用或响应解析失败（SDK 异常与 JSON 解析错误都不会穿出本方法）
-        """
+        """调用 Chat Completions 并适配成 Anthropic 格式。"""
         # 将 Anthropic 格式的 messages 转换成 OpenAI 格式
         openai_messages = self._convert_messages_to_openai(messages)
 
@@ -97,15 +74,7 @@ class OpenAIProvider(BaseProvider):
         openai_tools = self._convert_tools_to_openai(tools)
 
         def attempt():
-            """一次完整的尝试：请求 + 适配。
-
-            适配必须留在重试**内部**。它原先在 `_with_retry` 之外，于是
-            `json.loads(tool_call.function.arguments)` 在 MAX_TOKENS 截断时抛出的
-            JSONDecodeError 会绕过所有归一逻辑直接穿到 `agent_loop`（那里只捕获
-            ProviderError），CLI 带着 traceback 崩掉、会话一起丢失。
-            放进来的另一个好处是：适配期的任何异常都会被 `_classify_error`
-            兜底成 ProviderError，不存在「某条支路忘了翻译」的漏网。
-            """
+            """一次完整尝试：请求 + 适配（适配放在重试内，异常才能被归一）。"""
             if on_text is not None:
                 # 流式分支自己发请求（要先试 stream_options 再降级），
                 # 但最终仍然返回同一个适配后的响应对象
@@ -130,18 +99,7 @@ class OpenAIProvider(BaseProvider):
         openai_tools: list[dict[str, Any]],
         max_tokens: int,
     ) -> Any:
-        """流式请求，并把分片拼回与非流式**完全一致**的响应对象。
-
-        两个必须自己处理的点：
-
-        1. **分片累加**。文本是逐块来的；tool_call 的参数更是按 `index` 分片、
-           可能拆在十几个 chunk 里。拼装必须按 index 归并，拼完才能交给
-           `_parse_tool_arguments`（截断检测也因此照常生效）。
-        2. **流中断不能重试**。一旦有文字已经交给 `on_text`（用户已经看见），
-           重试就会把同样的内容打第二遍。这里的做法是：首片之前抛原异常，交给
-           `_with_retry` 按可重试错误处理；首片之后立刻转成不可重试的
-           ProviderError，让本轮干净结束。
-        """
+        """流式请求，把分片拼回与非流式完全一致的响应对象。"""
         emitted = False
         usage = None
         finish_reason = None
@@ -251,12 +209,7 @@ class OpenAIProvider(BaseProvider):
         text_parts: list[str],
         calls: dict[int, dict[str, str]],
     ) -> Any:
-        """端点没给 usage 时的估算，并提醒一次。
-
-        不静默返回 0：`TURN_TOKEN_BUDGET`（累计消耗）与 `MAX_CONTEXT_TOKENS`
-        （上下文压缩）都依赖 usage，默默失效等于两道护栏一起消失。
-        估算复用 context 里的启发式函数，避免两处口径不一致。
-        """
+        """端点未给 usage 时按字符估算，并只提醒一次。"""
         if not self._warned_missing_usage:
             print(
                 "[provider] 端点未返回 usage（可能不支持 stream_options），"
@@ -280,11 +233,7 @@ class OpenAIProvider(BaseProvider):
         return self.model
 
     def _classify_error(self, exc: BaseException) -> ProviderError:
-        """把 openai SDK 的异常翻译成 ProviderError。
-
-        顺序有讲究：APITimeoutError 是 APIConnectionError 的子类，
-        必须先判断超时，否则超时会被描述成「连接失败」。
-        """
+        """把 openai SDK 异常翻译成 ProviderError。"""
         if isinstance(exc, APITimeoutError):
             return ProviderError(
                 "请求超时",
@@ -318,25 +267,7 @@ class OpenAIProvider(BaseProvider):
 
     @staticmethod
     def _convert_tools_to_openai(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """
-        将 Anthropic 格式的工具定义转换成 OpenAI function calling 格式。
-
-        两种形态的差异：
-
-            Anthropic  {"name": ..., "description": ..., "input_schema": {...}}
-            OpenAI     {"type": "function",
-                        "function": {"name": ..., "description": ..., "parameters": {...}}}
-
-        漏掉这一步的后果不是「工具不可用」，而是端点直接 400：
-        `'type' is a required property - 'tools.0'` —— 因为校验发生在
-        模型与权限检查之前，报错信息完全指不到真正的起因。
-
-        Args:
-            tools: Anthropic 格式的工具列表
-
-        Returns:
-            OpenAI 格式的工具列表
-        """
+        """Anthropic 工具定义 → OpenAI function 定义。"""
         converted = []
         for tool in tools:
             converted.append({
@@ -354,24 +285,7 @@ class OpenAIProvider(BaseProvider):
         return converted
 
     def _convert_messages_to_openai(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """
-        将 Anthropic 格式的 messages 转换成 OpenAI 格式。
-
-        Anthropic 格式:
-            {"role": "user", "content": "text"}  或
-            {"role": "user", "content": [{"type": "text", "text": "..."}, ...]}
-            {"role": "assistant", "content": [{"type": "text", "text": "..."}, {"type": "tool_use", ...}]}
-
-        OpenAI 格式:
-            {"role": "user", "content": "text"}
-            {"role": "assistant", "content": "text", "tool_calls": [...]}
-
-        Args:
-            messages: Anthropic 格式的消息列表
-
-        Returns:
-            OpenAI 格式的消息列表
-        """
+        """Anthropic 消息 → OpenAI 消息（含 tool_calls 与 tool 消息）。"""
         openai_messages = []
 
         for msg in messages:
@@ -441,85 +355,43 @@ class OpenAIProvider(BaseProvider):
         return openai_messages
 
     @staticmethod
-    def _parse_tool_arguments(tool_call: Any, *, truncated: bool) -> dict[str, Any]:
-        """
-        把 ``tool_call.function.arguments`` 解析成 dict。
-
-        SDK 给的是**字符串**（JSON 文本），不是对象；而 loop 与 dispatch 都要求
-        `input` 是 dict（dispatch 用 `handler(**block.input)` 调用）。解析失败
-        必须在这里变成可诊断的 ProviderError，不能把 JSONDecodeError 放出去。
-
-        Args:
-            tool_call: OpenAI 的 tool_call 对象
-            truncated: 本次响应的 finish_reason 是否为 length
-
-        Returns:
-            参数 dict（无参数时为空 dict）
-
-        Raises:
-            ProviderError: 参数不是合法 JSON，或不是 JSON 对象
-        """
+    def _parse_tool_arguments(
+        tool_call: Any, *, truncated: bool
+    ) -> tuple[dict[str, Any], str | None]:
+        """解析 arguments。失败返回 (空 dict, 给模型的错误说明)，不抛异常也不重试。"""
         raw = tool_call.function.arguments
         name = tool_call.function.name
 
         # 部分端点在无参数工具上给空字符串/None，这不是错误
         if raw is None or not str(raw).strip():
-            return {}
+            return {}, None
 
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
             if truncated:
-                raise ProviderError(
-                    f"工具调用参数被截断（{name}）：模型输出触到了 max_tokens，"
-                    f"arguments 在第 {exc.pos} 个字符处断开，不是合法 JSON",
-                    retryable=False,  # 同样的 max_tokens 重发只会再截一次
-                    code="invalid_tool_arguments",
-                    hint=(
-                        "调大 .env 的 MAX_TOKENS，或让模型把大文件拆成多次 "
-                        "write_file / edit_file 分批写。"
-                    ),
-                ) from exc
-
-            raise ProviderError(
-                f"工具调用参数不是合法 JSON（{name}）：{exc.msg}（第 {exc.pos} 个字符）",
-                retryable=True,  # 未截断的坏 JSON 多为随机翻车，重试可能成功
-                code="invalid_tool_arguments",
-                hint=(
-                    "已按退避重试；持续失败可调大 MAX_TOKENS，"
-                    "或换用 function calling 更稳定的模型。"
-                ),
-            ) from exc
-
-        if not isinstance(parsed, dict):
-            raise ProviderError(
-                f"工具调用参数不是 JSON 对象（{name}）：得到 {type(parsed).__name__}",
-                retryable=not truncated,
-                code="invalid_tool_arguments",
-                hint="工具参数必须是 JSON 对象，请让模型按 schema 重新生成。",
+                return {}, (
+                    f"工具调用参数不完整（{name}）：这次输出撞到了 max_tokens，"
+                    f"arguments 在第 {exc.pos} 个字符处断开，本地未执行。"
+                    f"请把内容拆成多次 write_file / edit_file 分批写，"
+                    f"或改用 edit_file 做局部修改。"
+                )
+            return {}, (
+                f"工具调用参数不是合法 JSON（{name}）：{exc.msg}（第 {exc.pos} 个字符），"
+                f"本地未执行。请重新发起一次调用，确保 arguments 是完整的 JSON 对象；"
+                f"写大文件时同样建议拆成多次写入。"
             )
 
-        return parsed
+        if not isinstance(parsed, dict):
+            return {}, (
+                f"工具调用参数不是 JSON 对象（{name}）：得到 {type(parsed).__name__}，"
+                f"本地未执行。工具参数必须是 JSON 对象，请按 schema 重新生成。"
+            )
+
+        return parsed, None
 
     def _adapt_response(self, response: Any) -> Any:
-        """
-        将 OpenAI 响应适配成 Anthropic 格式。
-
-        OpenAI 格式：
-            response.choices[0].message.content: str
-            response.choices[0].message.tool_calls: list[ToolCall]
-
-        Anthropic 格式：
-            response.content: list[Block]，Block 有 .type 属性
-                - TextBlock: type="text", text=...
-                - ToolUseBlock: type="tool_use", id=..., name=..., input=...
-
-        Args:
-            response: OpenAI ChatCompletion 对象
-
-        Returns:
-            带有 .content 属性的适配对象
-        """
+        """把 OpenAI 响应适配成 Anthropic 格式。"""
         message = response.choices[0].message
         # "length" 表示输出撞到了 max_tokens：此时 arguments 很可能被切断，
         # 解析失败要按「截断」解释，而不是含糊地说「不是合法 JSON」
@@ -542,18 +414,25 @@ class OpenAIProvider(BaseProvider):
             for tool_call in message.tool_calls:
                 class ToolUseBlock:
                     type = "tool_use"
-                    def __init__(self, id: str, name: str, input: dict):
+                    def __init__(self, id: str, name: str, input: dict, parse_error: str | None = None):
                         self.id = id
                         self.name = name
                         self.input = input
+                        # 参数没解析出来时这条调用不会被执行；错误文本由 loop
+                        # 变成配对的 tool_result 交还给模型（见 _parse_tool_arguments）
+                        self.parse_error = parse_error
                     def model_dump(self):
                         return {"type": "tool_use", "id": self.id, "name": self.name, "input": self.input}
 
+                arguments, parse_error = self._parse_tool_arguments(
+                    tool_call, truncated=truncated
+                )
                 content_blocks.append(
                     ToolUseBlock(
                         id=tool_call.id,
                         name=tool_call.function.name,
-                        input=self._parse_tool_arguments(tool_call, truncated=truncated),
+                        input=arguments,
+                        parse_error=parse_error,
                     )
                 )
 
