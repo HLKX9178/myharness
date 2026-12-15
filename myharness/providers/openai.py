@@ -221,6 +221,7 @@ class OpenAIProvider(BaseProvider):
             slot["arguments"] for slot in calls.values()
         )
         return SimpleNamespace(
+            is_estimated=True,
             prompt_tokens=max(1, estimate_messages_tokens(openai_messages)),
             completion_tokens=max(1, estimate_tokens(output)),
             # 估出来的数字不含缓存信息，显式给 0：让 loop 侧统一按「未上报」处理，
@@ -453,6 +454,8 @@ class OpenAIProvider(BaseProvider):
             output_tokens=response.usage.completion_tokens,
             cached_tokens=cached_prompt_tokens(response.usage),
         )
+
+        usage.is_estimated = getattr(response.usage, "is_estimated", False) is True
 
         # 创建适配对象
         class AdaptedResponse:

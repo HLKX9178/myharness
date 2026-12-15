@@ -192,6 +192,9 @@ def agent_loop(
     messages: list,
     workspace: Path | None = None,
     on_text: Callable[[str], None] | None = None,
+    *,
+    on_usage: Callable[[Any], None] | None = None,
+    max_turns: int | None = None,
 ) -> LoopOutcome:
     """驱动一轮完整对话，返回 LoopOutcome。"""
     # 对话轮次边界：清空有状态 hook 的跨轮数据
@@ -217,7 +220,8 @@ def agent_loop(
     # workspace 要显式传入，TeamAgent 的 worker 各有自己的目录。
     system_prompt = build_system_prompt(workspace=workspace)
 
-    for _ in range(MAX_TURNS):
+    limit = MAX_TURNS if max_turns is None else min(MAX_TURNS, max_turns)
+    for _ in range(limit):
         turns += 1
         # 压缩上下文（如果需要）。按 token 估算而不是条数：一条大 tool_result
         # 就能把预算吃满，按条数看却只有「1 条消息」。
@@ -261,13 +265,15 @@ def agent_loop(
 
         used = response.usage.input_tokens + response.usage.output_tokens
         total_tokens += used
+        if on_usage is not None:
+            on_usage(response.usage)
         # total 是本轮累计（每轮重发历史，涨得快），ctx 是这次请求的输入大小。
         # cache 是前缀是否稳定的唯一证据：它长期为 0 说明 [tools][system][messages]
         # 某一段在变，用 run_prefix_audit.py 定位。
         cached = cached_prompt_tokens(response.usage)
         hit = f"{cached * 100 // response.usage.input_tokens}%" if response.usage.input_tokens else "-"
         print(
-            f"{Color.GRAY}  [tokens] turn {turns}/{MAX_TURNS}: +{used:,} "
+            f"{Color.GRAY}  [tokens] turn {turns}/{limit}: +{used:,} "
             f"(total: {total_tokens:,}, ctx: {response.usage.input_tokens:,}, "
             f"cache: {cached:,} / {hit}){Color.RESET}"
         )
@@ -365,11 +371,11 @@ def agent_loop(
             print(f"{Color.YELLOW}  [guard] {headline}{Color.RESET}")
 
     print(
-        f"{Color.RED}  [warn] 达到最大轮次上限 ({MAX_TURNS})，本轮未完成{Color.RESET}"
+        f"{Color.RED}  [warn] 达到最大轮次上限 ({limit})，本轮未完成{Color.RESET}"
     )
     print(
         f"{Color.GRAY}  该上限是兜底：正常任务应当先被「无进展」「连续失败」或 token "
         f"预算拦住。若确实需要更多轮，调大 .env 的 MAX_TURNS，或把任务拆成几步。"
         f"{Color.RESET}"
     )
-    return LoopOutcome("max_turns", turns, total_tokens, detail=f"用满 {MAX_TURNS} 轮")
+    return LoopOutcome("max_turns", turns, total_tokens, detail=f"用满 {limit} 轮")

@@ -39,6 +39,7 @@ def main():
         help="Output path for report (default: .eval/reports/latest.json)",
     )
 
+    parser.add_argument("--prices", type=Path, help="JSON rates by provider/model (USD per million)")
     args = parser.parse_args()
 
     # 选择任务
@@ -54,7 +55,9 @@ def main():
         return 1
 
     # 运行评测
-    runner = EvalRunner()
+    import json
+    prices = json.loads(args.prices.read_text(encoding="utf-8")) if args.prices else {}
+    runner = EvalRunner(prices=prices)
     report = runner.run_suite(tasks, baseline_path=args.baseline)
 
     # 保存报告
