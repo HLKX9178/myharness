@@ -1,57 +1,25 @@
 # myharness
 
-**通用 Agent Harness 基础设施。**
+一个用 Python 编写的命令行 Agent 运行框架。用户指定工作目录和目标，模型决定下一步调用哪个工具。框架负责检查权限、执行工具、把结果交回模型，并保存对话，方便下次继续。
 
-模型提供智能，Harness 提供环境。本项目负责构建后者 —— 把模型接入真实环境所需的
-全部能力做扎实：工具治理、权限与沙箱、状态与记忆、外部连接、并发调度、多 Agent
-协作，以及可观测性与评测。
+[快速开始](#快速开始) · [运行流程](#架构) · [定时任务](#定时任务) · [评测与回归](#评测与回归) · [能力边界](#能力边界)
 
-> **Agency 来自模型训练，不来自外围代码。**
-> 本项目不创造智能，只负责构建模型运行所需的环境。
+## 从一次任务看框架
 
----
+假设你希望模型在一个已有仓库中定位某次测试失败。可以先要求它阅读测试文件并解释失败条件，再让它修改实现并复查。下面几处代码分别决定了这次操作能做什么、何时结束，以及事后如何核对。
 
-## 设计取向
-
-本项目追求**工程严谨性而非功能数量**。一个边界清晰、行为可预测、结果可度量的
-Harness，胜过一个功能很多但无法信任的 Harness。
-
-三个不可动摇的取向：
-
-- **模型无关** —— 通过 Provider 层适配，不绑定任何单一模型厂商。
-- **核心可读** —— Agent Loop 保持短小、可直接阅读和调试，不依赖重量级框架。
-- **行为可度量** —— 任何能力改进都必须能用评测数据证明。
-
-对应的工程约束写在 [`AGENTS.md`](AGENTS.md) 的「不可违反的契约」一节，
-并由 `tests/test_hooks.py` 中的架构约束测试强制检查。
-
----
-
-## 能力概览
-
-| 里程碑 | 能力 | 状态 |
-|---|---|---|
-| M0 | 地基：Provider 抽象，Agent Loop 不依赖具体模型 SDK | ✅ |
-| M1 | 单 Agent 可用：工具注册系统与基础工具集 | ✅ |
-| M2 | 状态与安全：会话持久化、上下文压缩、权限与审计 | ✅ |
-| M3 | 扩展机制：技能加载、跨会话长期记忆 | ✅ |
-| M4 | 外部连接：MCP（stdio + Streamable HTTP） | ✅ |
-| M5 | 并发与调度：后台任务、cron 定时、重启恢复 | ✅ |
-| M6 | 多 Agent 协作：共享任务板、进程隔离、崩溃接管 | ✅ |
-| M7 | 治理：可复现的评测报告 | ✅ |
-| M8 | 交付：文档、架构图与 ADR | ✅ |
-
----
+| 关注点 | 运行时行为 | 代码入口 |
+| --- | --- | --- |
+| 切换模型 | 将 Anthropic 和 OpenAI 兼容接口转换成统一的消息、工具调用和用量结构 | [providers](myharness/providers/) |
+| 工具与权限 | 工具调用进入统一分发入口，先检查权限和重复调用，再记录执行结果 | [dispatch.py](myharness/dispatch.py) · [bootstrap.py](myharness/bootstrap.py) |
+| 循环终止 | 跟踪轮数、Token 预算、连续错误和无进展状态，保留停止原因 | [loop.py](myharness/loop.py) · [guards.py](myharness/guards.py) |
+| 会话恢复 | 持久化消息，压缩上下文时保留工具调用和结果的配对关系 | [session.py](myharness/session.py) · [context.py](myharness/context.py) |
+| 定时执行 | 按 cron 推进触发时间，跨进程更新同一份调度文件 | [scheduler.py](myharness/runtime/scheduler.py) |
+| 评测 | 在独立目录核验工具回执与文件产物，按模型统计用量 | [eval.py](myharness/eval.py) · [任务集](myharness/eval_tasks.py) |
 
 ## 环境要求
 
-- **Python 3.12+**
-- **一个模型 API**，二选一：
-  - Anthropic 兼容端点（Anthropic / 智谱 GLM / Kimi / DeepSeek）
-  - OpenAI 兼容端点（阿里云百炼 / OpenAI 等）
-- 无重量级核心依赖：运行时只需要 `anthropic`、`openai`、`python-dotenv`、`croniter`
-
----
+使用 Python 3.12 或更高版本，并准备一个 Anthropic 或 OpenAI 兼容端点的模型 ID 和 API Key。依赖见 [requirements.txt](requirements.txt)。首次试用建议指定一个独立的练习目录，避免操作重要文件。
 
 ## 快速开始
 
@@ -63,68 +31,28 @@ cd myharness
 python -m venv .venv
 ```
 
-激活虚拟环境 —— **不同 shell 用的脚本不一样**，用错会出现
-`无法加载模块".venv"` 之类的报错：
+根据终端激活虚拟环境，然后运行 `python -m pip install -r requirements.txt`。
 
-```powershell
-# PowerShell（注意开头的 .\ 和 .ps1 后缀，两个都不能少）
-.\.venv\Scripts\Activate.ps1
-```
+| 终端 | 激活虚拟环境 | 首次复制配置模板 |
+| --- | --- | --- |
+| Windows PowerShell | `.\.venv\Scripts\Activate.ps1` | `Copy-Item .env.example .env` |
+| Windows 命令提示符 | `.venv\Scripts\activate.bat` | `copy .env.example .env` |
+| Windows Git Bash | `source .venv/Scripts/activate` | `cp .env.example .env` |
+| Linux、macOS 或 WSL | `source .venv/bin/activate` | `cp .env.example .env` |
 
-```bat
-REM cmd.exe
-.venv\Scripts\activate.bat
-```
-
-```bash
-# Git Bash / WSL
-source .venv/Scripts/activate
-# Linux / macOS
-source .venv/bin/activate
-```
-
-然后安装依赖：
-
-```bash
-pip install -r requirements.txt
-```
-
-> **不想折腾激活？** 直接用虚拟环境里的解释器，可以完全绕开各 shell 的差异
-> —— `run.bat` 就是这么做的：
->
-> ```bash
-> .venv\Scripts\python.exe -m pip install -r requirements.txt
-> .venv\Scripts\python.exe -m myharness
-> ```
->
-> PowerShell 若提示「禁止运行脚本」，说明执行策略限制了 `Activate.ps1`；
-> 用上面这种不激活的方式即可，不需要改系统策略。
+如果 PowerShell 限制激活脚本，可直接运行 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。后续命令也可将 `python` 替换为这个解释器路径。已有 `.env` 时请保留原文件。
 
 ### 2. 配置
 
-```bash
-cp .env.example .env          # Windows cmd: copy .env.example .env
+在仓库根目录编辑 [配置模板](.env.example) 的本地副本 `.env`。下面以 OpenAI 兼容接口为例，请替换占位值。
+
+```dotenv
+PROVIDER=openai
+MODEL_ID=your-model-id
+OPENAI_API_KEY=your-api-key
 ```
 
-编辑 `.env`，**至少**填入 API Key 与模型 ID：
-
-```bash
-PROVIDER=anthropic                  # anthropic | openai
-MODEL_ID=claude-sonnet-4-6
-ANTHROPIC_API_KEY=sk-your-key-here
-```
-
-> `.env` 与 `.env.*` 均已被 `.gitignore` 排除。**切勿提交任何密钥。**
-
-忘了创建 `.env`、或漏填必需项时，启动会**立刻**给出一条提示并退出（退出码 2），
-而不是抛 traceback 或等到第一次请求才失败：
-
-```
-[配置错误] MODEL_ID 未设置 —— 它是模型的名字，例如 claude-sonnet-4-6 / qwen-plus / glm-4-flash。
-修复：在仓库根目录（即 README.md 所在目录）创建 .env 并填入该项：
-    cp .env.example .env        # Windows: copy .env.example .env
-若 .env 已存在，说明里面缺少或注释掉了这一行。
-```
+第三方端点还需按服务商要求填写 `OPENAI_BASE_URL`。使用 Anthropic 协议时，改填 `PROVIDER=anthropic`、`MODEL_ID`、`ANTHROPIC_API_KEY`，需要时再指定 `ANTHROPIC_BASE_URL`。请勿将密钥、会话记录或包含私有内容的评测报告提交到 Git。
 
 ### 3. 运行
 
@@ -132,15 +60,11 @@ ANTHROPIC_API_KEY=sk-your-key-here
 python -m myharness
 ```
 
-Windows 下也可双击 `run.bat`，或在 VS Code 中按 `F5` 启动（带断点调试）。
+Windows 可双击 [run.bat](run.bat)。进入交互界面后，可以先试一次只读任务。
 
-```
-YOU >> 创建一个 Python 文件计算斐波那契数列
-BOT >> 我先看一下目录结构。
-  [tool] glob_files(['*.py'])
-  [result] ...
-BOT >> 目录里只有入口文件，我新建一个 fibonacci.py。
-```
+> 请读取 requirements.txt，按运行依赖和测试依赖分组列出包名，不要修改文件。
+
+检查终端是否显示读取文件的工具调用及回执，再核对答案中是否识别出 `pytest`。退出后，使用 `python -m myharness --list-sessions` 查看记录，使用 `python -m myharness --resume last` 恢复会话。
 
 回复是**流式**的：模型一开始生成就逐段打印，每条 assistant 消息各自带
 `BOT >>` 前缀；工具调用与结果仍由 hook 实时显示。想关掉流式（比如排查显示
@@ -195,13 +119,11 @@ python -m myharness --workspace "C:\Users\me\Desktop\某个项目"
 成功，所以它既不计入「连续失败中止」，也不计入「无进展中止」，只会得到一条提示，
 让模型改路径或提示你用 `--workspace` 重开。
 
-中文路径从终端粘贴时可能被编码破坏（UTF-8 被当成 GBK，`杂项` 变成 `鏉傞」`）。
-命令行会认出这种情况、还原到真实目录并打印一行提示；还原不出来才按「目录不存在」
-报错，退出码 2。
+若终端粘贴中文路径后出现乱码，程序会尝试还原完整路径。路径中仅部分目录名损坏时，自动还原可能失败。可以先在终端切换到目标目录，再通过 `--workspace .` 指定工作区。
 
 ## 配置项
 
-全部通过 `.env` 提供。除 `MODEL_ID` 外均有默认值。
+由 [config.py](myharness/config.py) 加载。仓库根目录 `.env` 中的同名值优先于系统环境变量。启动时需要模型 ID 和所选协议的 API Key。
 
 | 变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
@@ -303,21 +225,25 @@ OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 
 ## 架构
 
-```
-用户输入
-   │
-   ▼
-agent_loop()            loop.py —— 只保留循环不变量
-   │
-   ▼
-execute_tool()          dispatch.py —— 唯一的工具执行入口
-   │
-   ├─ PreToolUse   ── permission_hook → repeat_call_guard → log_hook
-   ├─ handler      ── 工具实现（永远返回字符串）
-   └─ PostToolUse  ── result_hook → failure_guard → progress_guard → large_output_hook
+每轮运行依次处理用户输入、模型响应和工具结果。工具执行失败会生成对应的 `tool_result`，模型可以根据错误信息修正参数。达到预算或守卫阈值时，主循环返回停止原因。
+
+```mermaid
+flowchart TD
+  A["用户请求与会话历史"] --> B["注入相关记忆并检查上下文"]
+  B --> C["调用模型并记录用量"]
+  C --> D{"有工具调用？"}
+  D -- "否" --> H["结束本轮并保存状态"]
+  D -- "是" --> E{"前置检查通过？"}
+  E -- "是" --> F["执行工具并处理结果"]
+  E -- "否" --> G["生成拒绝回执"]
+  F --> I["按调用 ID 回填结果"]
+  G --> I
+  I --> J{"达到停止条件？"}
+  J -- "否" --> C
+  J -- "是" --> H
 ```
 
-**横切逻辑一律实现为 hook，不写进 Agent Loop。** 四个扩展点：
+[bootstrap.py](myharness/bootstrap.py) 按顺序注册四类 hook。
 
 | 事件 | 时机 | 典型用途 |
 |---|---|---|
@@ -330,8 +256,7 @@ hook 返回 `None` 表示放行；返回其它值表示拦截，该值短路后�
 `tool_result`。`UserPromptSubmit` 例外：多个 hook 的字符串结果**合并而不短路**，
 返回 `Block(reason)` 才拒绝输入。
 
-**为什么这是硬约束**：权限判定若依赖「每个工具自己记得调用」，新增工具就会
-**静默绕过**安全检查。hook 位于 dispatch 路径上，使绕过在结构上不可能。
+新增工具时，需要在 [security.py](myharness/security.py) 核对它的权限策略，并在 [工具分发测试](tests/test_hooks.py) 中验证拦截顺序。仅接入统一入口并不能自动获得专用策略。
 
 长期记忆也挂在这条链上：`UserPromptSubmit` 把最多 3 条相关记忆包成
 `<context>` 拼进**当前用户消息**，`Stop` 负责自动提取写入。记忆**不进 system
@@ -380,22 +305,9 @@ Provider 层负责三件事：**接口统一、错误归一、重试归属**。
 
 ## 多 Agent 协作
 
-多个 Agent 以 **独立进程** 并行工作，通过文件系统共享任务板与消息队列，
-各自持有隔离的工作目录。
+[teams](myharness/teams/) 保留单机多进程协作实验。`spawn_team` 创建工作进程，`create_task` 将任务放进共享任务板，`list_tasks` 和 `get_task_result` 用于查询状态与结果。
 
-```python
-from myharness.tools import spawn_team, create_task, list_tasks
-```
-
-```
-> 启动 3 个 Agent 帮我处理这些任务
-   模型调用 spawn_team(3) → 再调用 create_task(...) 投递任务
-   查看进度：list_tasks()
-```
-
-- **崩溃接管**：任务带超时，认领者崩溃后会被其他成员重新认领。
-- **消息投递**：不丢失、不重复。
-- **文件隔离**：每个 Agent 有独立 workspace，并行修改互不干扰。
+任务板按领取时间判断是否超时。执行时间超过超时阈值的任务可能被其他进程再次领取。需要避免重复写入或重复发送的操作，应在业务侧设计幂等键或由人工确认。常规交互和以下定时任务均可独立使用。
 
 ---
 
@@ -424,15 +336,54 @@ python -m myharness --list-jobs     # 看任务、下次触发时间、最近一
 python -m myharness --run-jobs      # 前台常驻，Ctrl-C 优雅停止
 ```
 
-- 状态文件：`.myharness/schedules.json`（原子写，写一半被杀不会丢任务）；
-- 常驻进程每轮与状态文件对齐：另一个进程（交互式会话）新登记或取消的任务
-  即时生效，不需要重启调度器；
-- 每次运行的会话留档在 `.myharness/scheduled/<task_id>/`，可用 `--resume` 打开；
-- 到期先推进 `next_run` 再执行，单个任务不会在同一分钟里反复触发；
-- 进程在执行中途被杀，重启后该任务标记为 `interrupted`，不会伪装成成功；
-- 模型调用失败时任务记为 `error` 并保留原因 —— 定时任务最怕的是静默停摆。
+### 并发写入与重启
 
----
+| 场景 | 处理方式 |
+| --- | --- |
+| 一个进程执行任务，另一个登记新任务 | 写入前先锁定 `.myharness/schedules.json.lock` 并重读状态。只在短暂的读写期间持锁，模型运行期间释放锁。 |
+| 正在执行的任务被取消或改配 | 保存结果前核对任务 ID 与 `run_id`，忽略已过期的执行结果。取消登记不会强制终止已启动的工具。 |
+| 写文件时进程中断 | 先写同目录临时文件并刷新到磁盘，再原子替换 `schedules.json`。若现有 JSON 无法解析，拒绝覆盖，需先修复文件。 |
+| 调度器退出后重新启动 | 启动时将遗留的运行中状态标为 `interrupted`。调度器在派发前先推进下一次触发时间，不会自动补做所有错过的执行。 |
+
+建议一个仓库只启动一个常驻调度进程。先登记任务再执行 `--run-jobs`，没有任务时命令会退出。任务会话保存在 `.myharness/scheduled/<task_id>/`。可通过 [跨进程回归测试](tests/test_scheduler_persistence.py) 查看取消、改配、并发注册和损坏文件的预期行为。
+
+## 评测与回归
+
+[内置任务集](myharness/eval_tasks.py) 包含 9 个用例，分为基础操作、推理、错误处理和多步任务。运行 `run_eval.py` 会调用配置的模型，可能产生费用。离线单元测试见下方的[参与开发](#参与开发)。
+
+```bash
+python run_eval.py --category basic --output .eval/reports/basic-v1.json
+python run_eval.py --category basic --baseline .eval/reports/basic-v1.json --output .eval/reports/basic-v2.json
+```
+
+去掉 `--category` 运行全部任务。默认输出为 `.eval/reports/latest.json`。请保留独立的基线文件，并在同一任务集、模型、计价表和运行环境下比较。程序会跳过计量版本不同的基线。所有任务通过时退出码为 0，存在失败任务时为 1。
+
+| 报告内容 | 如何判断 |
+| --- | --- |
+| `success`、`error` | 主循环正常结束并通过任务断言才算成功。文件题还会核对实际文件和对应的工具回执。 |
+| `metadata.tokens` | 按主循环各次模型响应累加，区分普通输入、输出、缓存读取和缓存写入。OpenAI 输入量中已包含的命中部分会先扣除，避免双算。 |
+| `metadata.usage_estimated`、`metadata.usage_complete` | 区分估算和完整性。主循环之外的模型请求不计入这里。 |
+| `p95_duration` | 将任务耗时从小到大排序，取第 ⌈0.95 × 样本数⌉ 项。小样本中该值可能就是最大值。 |
+| `total_cost_usd` | 按提供的费率计算。任一用例缺少所需价格、使用估算用量或记录不完整时，整份报告显示 `null`。 |
+
+要估算费用，可将下列示例保存为 `prices.json`，把键替换为 `PROVIDER/MODEL_ID`，把数值换成实际的每百万 Token 美元价格。示例仅用于展示格式。
+
+```json
+{
+  "openai/example-model": {
+    "input": 1.0,
+    "output": 2.0,
+    "cache_read": 0.5,
+    "cache_write": 1.0
+  }
+}
+```
+
+```bash
+python run_eval.py --category basic --prices prices.json
+```
+
+每道题在独立的 `.eval/task-*` 目录里运行。排查失败时，先看报告中的停止原因和工具回执，再到对应的 `metadata.workspace` 目录核对产物。保存的报告可能包含完整消息和工具输出。
 
 ## MCP 集成
 
@@ -497,31 +448,25 @@ myharness/                    仓库根：只放工具链、文档与项目元�
 
 ## 能力边界
 
-诚实标注本项目**不能**做什么：
-
-- **不训练或微调模型** —— Agency 来自模型，本项目只构建环境。
-- **不是某一个模型的专用封装** —— 通过 Provider 层保持模型无关。
-- **不追求功能数量** —— 优先保证已有能力的可靠性与可度量性。
-- **不是低代码平台** —— 本项目是代码库，不做可视化拖拽编排。
-- **不声称「生产级」** —— 这是一个个人项目，多 Agent 协作采用文件系统通信，
-  适合单机、中等规模的任务，不适合分布式部署。
-- **安全策略是「防误操作」而非「防恶意攻击」** —— 命令检查与路径边界能拦住
-  模型的手滑，但不是一个针对攻破者的沙箱。定时任务同样在无人值守的情况下
-  以完整工具权限执行，只在可信环境里使用。
-
----
+- 这是单机命令行项目，使用本地文件保存会话、调度和协作状态。跨主机部署需要另行设计存储与协调机制。
+- 工具路径检查和命令策略主要用于减少误操作。Shell、MCP 服务和定时任务仍受当前操作系统账号权限影响，请在可信工作目录使用，并限制可用凭据。
+- 评测分数取决于模型版本、提示词、环境和任务集。仓库不提供跨模型的固定性能承诺。
 
 ## 参与开发
 
-**开始任何改动前，请先阅读 [`AGENTS.md`](AGENTS.md)。**
+先阅读 [AGENTS.md](AGENTS.md)，在仓库根目录运行测试。若没有配置真实模型，下面的 PowerShell 示例只为当前终端设置测试用的占位值。已有 `.env` 的同名配置仍优先生效。
 
-提交前至少跑一遍：
-
-```bash
-pytest tests/
+```powershell
+$env:PROVIDER = "openai"
+$env:MODEL_ID = "offline-test"
+$env:OPENAI_API_KEY = "offline-test"
+$env:OPENAI_BASE_URL = "http://127.0.0.1:1"
+python -m pytest -q tests/
 ```
 
-其中定义了：
+快速检查本次变更可运行 `python -m pytest -q tests/test_scheduler_persistence.py tests/test_eval_accounting.py`。完整测试还覆盖工具授权、消息协议、上下文压缩、调度和终端行为。
+
+在 [AGENTS.md](AGENTS.md) 中可以查到以下开发约定。
 
 - 六条不可违反的契约（工具返回值、消息格式、定义与实现配对、错误处理、密钥管理、横切逻辑 hook 化）
 - 模块边界与单向依赖规则
