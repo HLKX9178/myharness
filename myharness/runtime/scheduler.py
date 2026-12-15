@@ -4,6 +4,8 @@ import json
 import os
 import threading
 import uuid
+from contextlib import contextmanager
+from copy import copy
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +40,7 @@ class ScheduledTask:
     last_result: str | None = None
     last_session: str | None = None
     next_run: str | None = None
+    run_id: str | None = None
 
 
 def _log(message: str) -> None:
@@ -51,6 +54,22 @@ def _next_run_after(cron_expr: str, base: datetime) -> str:
         return croniter(cron_expr, base).get_next(datetime).isoformat()
     except Exception as exc:
         raise ValueError(f"Invalid cron expression: {cron_expr}") from exc
+
+
+@contextmanager
+def _exclusive(path: Path):
+    """锁定独立的固定文件，不能锁会被 os.replace 替换的 JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        # 关闭描述符时释放锁。模型执行和网络请求不持有文件锁。
+        yield
 
 
 class Scheduler:
@@ -69,9 +88,8 @@ class Scheduler:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._running = False
-        # 状态文件最后被谁改过：用于发现别的进程的写入
-        self._stamp: int | None = None
-
+        self._snapshot: bytes | None = None
+        self._valid = False
         self.load_state()
 
     # ---------- 登记 / 查询 ----------
@@ -96,10 +114,7 @@ class Scheduler:
         next_run = _next_run_after(cron_expr, datetime.now())
         workspace_str = str(Path(workspace).resolve()) if workspace else None
 
-        # 先对齐磁盘，否则本次保存会把别的进程刚登记的任务一起写没
-        self._refresh_from_disk()
-
-        with self._lock:
+        with self._transaction():
             task = self._find(name)
             if task is None:
                 task = ScheduledTask(
@@ -121,15 +136,15 @@ class Scheduler:
                 task.next_run = next_run
                 # 重新登记等于重新开始，上一轮的错误不再代表当前配置
                 task.last_error = None
+                task.last_status = None
+                task.run_id = None
 
             self._save_state()
             return task.task_id
 
     def cancel(self, ref: str) -> bool:
         """取消任务（接受 task_id 或 name）。"""
-        self._refresh_from_disk()
-
-        with self._lock:
+        with self._transaction():
             task = self.get(ref)
             if task is None:
                 return False
@@ -195,15 +210,9 @@ class Scheduler:
         """执行所有到期任务。"""
         now = now or datetime.now()
 
-        # 常驻调度器和交互式会话是两个进程，各自持有一份内存状态。谁后保存谁
-        # 覆盖，用户刚登记的任务会静默消失。每轮先对齐磁盘（文件用 os.replace
-        # 原子更新，读到的永远是完整版本）。
-        self._refresh_from_disk()
-
         due: list[ScheduledTask] = []
         broken = False
-
-        with self._lock:
+        with self._transaction():
             for task in self.tasks.values():
                 if not task.enabled or not task.next_run:
                     continue
@@ -221,7 +230,7 @@ class Scheduler:
                 if now >= next_run:
                     due.append(task)
 
-            runnable = [task for task in due if self._advance(task, now)]
+            runnable = [copy(task) for task in due if self._advance(task, now)]
 
             if due or broken:
                 self._save_state()
@@ -233,6 +242,7 @@ class Scheduler:
 
     def _advance(self, task: ScheduledTask, now: datetime) -> bool:
         """把任务推进到下一次触发（调用方需持锁）。"""
+        task.run_id = uuid.uuid4().hex
         task.last_run = now.isoformat()
         task.last_status = STATUS_RUNNING
         try:
@@ -292,10 +302,10 @@ class Scheduler:
         session_id: str | None = None,
     ) -> None:
         """写回一次运行的结果并落盘。"""
-        with self._lock:
+        with self._transaction():
             current = self.tasks.get(task.task_id)
-            if current is None:
-                return  # 任务在执行期间被取消
+            if current is None or current.run_id != task.run_id:
+                return  # 已取消、改配或已进入更新的一次执行
             current.last_status = status
             current.last_error = error
             if result is not None:
@@ -316,64 +326,70 @@ class Scheduler:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         data = {task_id: asdict(task) for task_id, task in self.tasks.items()}
 
+        if self._snapshot and any(t.last_status == STATUS_INTERRUPTED for t in self.tasks.values()):
+            previous = json.loads(self._snapshot)
+            for key, row in data.items():
+                if row["last_status"] == STATUS_INTERRUPTED and previous.get(key, {}).get("last_status") == STATUS_RUNNING:
+                    data[key] = previous[key]
         tmp = self.state_file.with_name(self.state_file.name + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_file)
-        self._stamp = self._file_stamp()
+        self._snapshot = self.state_file.read_bytes()
+        self._valid = True
 
-    def _file_stamp(self) -> int | None:
-        """状态文件的版本戳（纳秒级 mtime）；文件不存在时返回 None。"""
-        try:
-            return self.state_file.stat().st_mtime_ns
-        except OSError:
-            return None
+    @contextmanager
+    def _transaction(self):
+        with self._lock, _exclusive(self.state_file):
+            self._refresh_from_disk()
+            if not self._valid:
+                raise RuntimeError(f"Cannot update {self.state_file}: invalid job state; restore valid JSON first")
+            try:
+                yield
+            except Exception:
+                self._valid = False
+                raise
 
-    def _refresh_from_disk(self) -> None:
-        """把别的进程写入的变更合并进来。"""
-        stamp = self._file_stamp()
-        if stamp is None or stamp == self._stamp:
-            return
-
+    def _refresh_from_disk(self, *, startup: bool = False) -> None:
+        """写前合并最新版本，取消优先。比较内容，不依赖时间戳精度。"""
         with self._lock:
-            disk = self._read_state()
-            if disk is None:
-                return  # 读失败：宁可继续用内存里的状态，也不清空
-            for task_id, task in self.tasks.items():
-                if task.last_status == STATUS_RUNNING:
-                    # 本进程正在执行它：磁盘上那份（哪怕是别的进程写的 ok）
-                    # 不知道这次执行的存在，以内存为准
-                    disk[task_id] = task
+            try:
+                raw = self.state_file.read_bytes()
+            except FileNotFoundError:
+                raw = None
+            if self._valid and raw == self._snapshot and not startup:
+                return
+            try:
+                disk = self._decode_state(raw)
+            except (ValueError, TypeError, AttributeError) as exc:
+                self._valid = False
+                _log(f"[scheduler] Cannot read {self.state_file}: {exc}")
+                return
+
+            for key, task in disk.items():
+                local = self.tasks.get(key)
+                if (not startup and self._valid and local and
+                        local.last_status == STATUS_RUNNING and local.run_id == task.run_id):
+                    disk[key] = local
+                elif startup and task.last_status == STATUS_RUNNING:
+                    task.last_status = STATUS_INTERRUPTED
+                    task.last_error = "Interrupted: previous process exited while running"
             self.tasks = disk
-            self._stamp = stamp
+            self._snapshot = raw
+            self._valid = True
 
     def load_state(self) -> None:
-        """从磁盘加载调度状态（构造时自动调用）。"""
-        loaded = self._read_state()
-        if loaded is None:
-            return
+        with self._lock, _exclusive(self.state_file):
+            self._refresh_from_disk(startup=True)
+            if self.tasks:
+                _log(f"[scheduler] Loaded {len(self.tasks)} scheduled tasks")
 
-        with self._lock:
-            self.tasks = loaded
-            self._stamp = self._file_stamp()
-
-        if loaded:
-            _log(f"[scheduler] Loaded {len(loaded)} scheduled tasks")
-
-    def _read_state(self) -> dict[str, ScheduledTask] | None:
-        """读状态文件；不存在返回空字典，读坏了返回 None。"""
-        if not self.state_file.exists():
-            return {}
-
-        try:
-            with self.state_file.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as exc:
-            _log(f"[scheduler] Failed to load state: {exc}")
-            return None
-
+    def _decode_state(self, raw: bytes | None) -> dict[str, ScheduledTask]:
+        data = json.loads(raw) if raw is not None else {}
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object keyed by task id")
         known = {field.name for field in fields(ScheduledTask)}
         loaded: dict[str, ScheduledTask] = {}
         skipped = 0
@@ -387,10 +403,6 @@ class Scheduler:
             clean = {k: v for k, v in task_data.items() if k in known}
             clean.setdefault("task_id", task_id)
             task = ScheduledTask(**clean)
-            if task.last_status == STATUS_RUNNING:
-                # 上次进程在执行中途退出，结果未知
-                task.last_status = STATUS_INTERRUPTED
-                task.last_error = "Interrupted: previous process exited while running"
             loaded[task.task_id] = task
 
         if skipped:
